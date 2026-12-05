@@ -1,0 +1,46 @@
+# =============================================================================
+# FILE: batch/reference/exchange_wallets.csv
+# THUỘC PHẦN: Người 4 – Batch, Lakehouse & Graph (Bảng tham chiếu E2)
+#
+# NÓ LÀM GÌ:
+#   Danh sách các ví nóng / ví gom tiền (omnibus hot wallets) nổi tiếng của các
+#   sàn giao dịch tập trung (Binance, Coinbase, Kraken, OKX) được gắn nhãn công
+#   khai trên các trình khám phá chuỗi khối (như Etherscan).
+#
+#   Hãy tưởng tượng ví cá nhân giống tài khoản riêng của từng người, còn ví nóng
+#   của sàn giống "tài khoản tổng của ngân hàng" chứa tiền trộn lẫn của hàng triệu
+#   khách hàng.
+#
+# VÌ SAO CẦN:
+#   1. Dừng lan truyền vết bẩn (stop taint propagation — brief mục 3.6 & 5.3):
+#      Nếu kẻ gian nạp 1.000 USDT bẩn vào ví tổng Binance 14, rồi lát sau một sinh
+#      viên rút 50 USDT từ Binance 14 về ví riêng, ta KHÔNG ĐƯỢC kết tội sinh viên
+#      đó! Đánh dấu ví sàn giúp thuật toán dừng lan truyền tại cửa sàn.
+#   2. Phát hiện dòng tiền nạp lên sàn trước giờ pump (brief mục 4.3).
+#   3. Cột `source` ghi rõ `"public label, verify"` để nhắc người vận hành rằng nhãn
+#      này thu thập từ nguồn công khai, cần đối chiếu định kỳ khi sàn thêm ví mới.
+#
+# ĐẦU VÀO / ĐẦU RA:
+#   - Đầu vào: Được đọc bởi `batch/spark/jobs/ref_tables.py`.
+#   - Đầu ra: Bảng Iceberg `lake.ref.exchange_wallets`.
+#
+# CÁCH CHẠY:
+#   python -m batch.spark.jobs.ref_tables
+#
+# THUẬT NGỮ:
+#   - Hot wallet (ví nóng): ví online của sàn dùng để xử lý nạp/rút hằng ngày.
+#   - Super-node (đỉnh siêu kết nối): đỉnh trong đồ thị có hàng triệu cạnh nối vào/ra.
+# =============================================================================
+address,exchange,label,source
+0x28c6c06298d514db089934071355e5743bf21d60,binance,Binance 14,"public label, verify"
+0x21a31ee1afc51d94c2efccaa2092ad1028285549,binance,Binance 15,"public label, verify"
+0xdfd5293d8e347dfe59e90efd55b2956a1343963d,binance,Binance 16,"public label, verify"
+0x3f5ce5fbfe3e9af3971dd833d26ba9b5c936f0be,binance,Binance 7,"public label, verify"
+0xf977814e90da44bfa03b6295a0616a897441acec,binance,Binance 8,"public label, verify"
+0x71660c4005ba85c37ccec55d0c4493e66fe775d3,coinbase,Coinbase 1,"public label, verify"
+0x503828976d22510aad0201ac7ec88293211d23da,coinbase,Coinbase 2,"public label, verify"
+0xa9d1e08c7793af67e9d92fe308d5697fb81d3e43,coinbase,Coinbase 10,"public label, verify"
+0x2910543af39aba0cd09dbb2d50200b3e800a63d2,kraken,Kraken 13,"public label, verify"
+0x267be1c1d684f78cb4f6a176c4911b741e4ffdc0,kraken,Kraken 4,"public label, verify"
+0x6cc5f688a315f3dc28a7781717a9a798a59fda7b,okx,OKX 1,"public label, verify"
+0x98ec059dc3adfbdd63429454aeb0c990fba4a128,okx,OKX 7,"public label, verify"

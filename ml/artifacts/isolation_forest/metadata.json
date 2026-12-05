@@ -1,0 +1,77 @@
+{
+  "model_name": "isolation_forest",
+  "trained_at": "2026-12-05T10:03:47.887Z",
+  "features": [
+    "volume_z",
+    "price_change_pct",
+    "taker_buy_ratio",
+    "trade_count",
+    "volume_usd",
+    "qty_entropy"
+  ],
+  "threshold": 0.6437741024618361,
+  "params": {
+    "algorithm": "IsolationForest",
+    "n_estimators": 150,
+    "contamination": 0.06,
+    "seed": 42,
+    "train_rows": 2100,
+    "val_rows": 450,
+    "test_rows": 450
+  },
+  "val_metrics": {
+    "pr_auc": 1.0,
+    "roc_auc": 1.0,
+    "precision_at_k": 1.0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1": 1.0,
+    "threshold": 0.6438
+  },
+  "test_metrics": {
+    "pr_auc": 1.0,
+    "roc_auc": 1.0,
+    "precision_at_k": 1.0,
+    "precision": 1.0,
+    "recall": 0.9688,
+    "f1": 0.9841,
+    "threshold": 0.6438
+  },
+  "feature_stats": {
+    "volume_z": {
+      "mean": 0.387281,
+      "std": 1.769505
+    },
+    "price_change_pct": {
+      "mean": 0.451392,
+      "std": 2.411914
+    },
+    "taker_buy_ratio": {
+      "mean": 0.502667,
+      "std": 0.089111
+    },
+    "trade_count": {
+      "mean": 159.182368,
+      "std": 132.042803
+    },
+    "volume_usd": {
+      "mean": 8686.81404,
+      "std": 10098.575765
+    },
+    "qty_entropy": {
+      "mean": 3.4141,
+      "std": 0.452541
+    }
+  },
+  "feature_gains": {
+    "volume_z": 0.16666666666666666,
+    "price_change_pct": 0.16666666666666666,
+    "taker_buy_ratio": 0.16666666666666666,
+    "trade_count": 0.16666666666666666,
+    "volume_usd": 0.16666666666666666,
+    "qty_entropy": 0.16666666666666666
+  },
+  "artifact_path": "C:\\Users\\NCPC\\Pictures\\Test_Antigravity\\ml\\artifacts\\isolation_forest\\model.pkl",
+  "mlflow_run_id": null,
+  "promoted_uri": null
+}

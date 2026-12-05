@@ -1,0 +1,9 @@
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = [
+    "batch/tests",
+    "ml/tests",
+    "serving/tests",
+    "streaming/tests",
+]
+asyncio_default_fixture_loop_scope = "function"

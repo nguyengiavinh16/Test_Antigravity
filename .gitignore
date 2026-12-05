@@ -221,3 +221,38 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+data/
+checkpoints/
+*.pt
+*.h5
+*.zip
+*.tar.gz
+
+# Môi trường ảo Python (Virtual Environments)
+venv/
+.venv/
+env/
+.env/
+ENV/
+venv.bak/
+env.bak/
+.conda/
+
+# Byte-code / Cache của Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Cache của Jupyter Notebook & IDE
+.ipynb_checkpoints/
+.vscode/
+.idea/
+.pytest_cache/
+.mypy_cache/
+
+# Các gói phân phối / Build
+build/
+dist/
+*.egg-info/
