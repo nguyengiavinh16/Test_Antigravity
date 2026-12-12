@@ -1,0 +1,152 @@
+% =============================================================================
+% CryptoGuard: Báo cáo Khoa học Chuẩn LaTeX (Tiếng Việt)
+% Hỗ trợ song song pdfLaTeX (T5 + utf8) và XeLaTeX/LuaLaTeX (fontspec)
+% =============================================================================
+\documentclass[11pt,a4paper]{article}
+
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[utf8]{inputenc}
+  \usepackage[T5]{fontenc}
+  \usepackage[vietnamese]{babel}
+\else
+  \usepackage{fontspec}
+  \setmainfont{DejaVu Serif}
+  \setsansfont{DejaVu Sans}
+  \setmonofont{DejaVu Sans Mono}
+  \usepackage[vietnamese]{babel}
+\fi
+
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{setspace}
+\setstretch{1.15}
+
+% Toán học và Định lý
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+
+% Bảng biểu và Đồ họa
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{longtable}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{float}
+
+% TikZ cho sơ đồ kiến trúc và luồng dữ liệu
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,backgrounds,calc}
+
+% Thuật toán (Pseudocode)
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+
+% Danh sách, Header/Footer, Chú thích, Tham khảo
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=teal!70!black,
+  urlcolor=blue!70!black
+]{hyperref}
+
+% =============================================================================
+% Việt hóa các nhãn khoa học chuẩn
+% =============================================================================
+\renewcommand{\figurename}{Hình}
+\renewcommand{\tablename}{Bảng}
+\renewcommand{\contentsname}{Mục lục}
+\renewcommand{\listfigurename}{Danh mục hình vẽ}
+\renewcommand{\listtablename}{Danh mục bảng biểu}
+\renewcommand{\refname}{Tài liệu tham khảo}
+\floatname{algorithm}{Thuật toán}
+\algrenewcommand\algorithmicrequire{\textbf{Đầu vào:}}
+\algrenewcommand\algorithmicensure{\textbf{Đầu ra:}}
+
+% Bảng màu học thuật nhất quán
+\definecolor{cgBlue}{RGB}{24,78,119}
+\definecolor{cgTeal}{RGB}{26,117,159}
+\definecolor{cgAmber}{RGB}{180,83,9}
+\definecolor{cgRed}{RGB}{153,27,27}
+\definecolor{cgSlate}{RGB}{51,65,85}
+\definecolor{cgBgLight}{RGB}{241,245,249}
+
+% Kiểu cột tabularx căn giữa/trái linh hoạt
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+% Header / Footer
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\textit{CryptoGuard: Giám sát Thao túng Thị trường và Rửa tiền On-chain}}
+\fancyhead[R]{\small\textit{Báo cáo Khoa học}}
+\fancyfoot[C]{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+% =============================================================================
+% Thông tin tiêu đề (Tác giả có thể chỉnh sửa trực tiếp bên dưới)
+% =============================================================================
+\title{%
+  \vspace{-1.0cm}
+  \textbf{\Large CryptoGuard: Kiến trúc Lambda/Lakehouse kết hợp Vòng phản hồi Thời gian thực trong Giám sát Thao túng Thị trường Tiền mã hóa và Truy vết Rửa tiền On-chain}\\[0.45em]
+  {\normalsize\textit{CryptoGuard: A Lambda/Lakehouse Architecture with Real-Time Feedback Loops for Cryptocurrency Market Manipulation Surveillance and On-Chain Money Laundering Tracing}}
+}
+
+\author{%
+  Nhóm Nghiên cứu và Phát triển Hệ thống CryptoGuard\thanks{Báo cáo kỹ thuật -- khoa học được tổng hợp trực tiếp từ mã nguồn, hợp đồng dữ liệu và kết quả kiểm chứng của dự án CryptoGuard. Tác giả/đơn vị có thể cập nhật trực tiếp thông tin thành viên tại \texttt{main.tex}.} \\
+  \small Khoa Công nghệ Thông tin / Hệ thống Dữ liệu Lớn \\
+  \small \texttt{cryptoguard-team@example.edu.vn}
+}
+
+\date{Tháng 12 năm 2026}
+
+\begin{document}
+
+\maketitle
+
+% =============================================================================
+% Tóm tắt (Tiếng Việt & Tiếng Anh)
+% =============================================================================
+\begin{abstract}
+Thị trường tiền mã hóa vận hành liên tục 24/7 trên hàng trăm sàn giao dịch tập trung (CEX) và mạng lưới chuỗi khối công khai, tạo ra môi trường dễ tổn thương trước các hành vi thao túng vi cấu trúc như bơm -- xả giá (\emph{pump-and-dump}), giao dịch tự khớp tạo thanh khoản giả (\emph{wash trading}), đặt -- hủy tường lệnh ảo (\emph{spoofing/layering}), cũng như dòng tiền rửa tiền đa bước (\emph{multi-hop layering}) từ các địa chỉ bị trừng phạt đổ vào ví sàn. Các hệ thống giám sát truyền thống thường tách rời hai miền dữ liệu ngoài chuỗi (\emph{off-chain}) và trên chuỗi (\emph{on-chain}), đồng thời gặp hạn chế về độ trễ khi vừa cần tính toán ngưỡng nền lịch sử dài hạn vừa phải phản ứng trong vài giây.
+
+Báo cáo này trình bày thiết kế, quy trình xử lý dữ liệu và phương pháp luận của \textbf{CryptoGuard} --- một hệ thống Dữ liệu lớn toàn diện dựa trên kiến trúc \textbf{Lambda / Lakehouse kết hợp vòng phản hồi thời gian thực}. Về mặt xử lý dữ liệu, hệ thống chuẩn hóa 10 nguồn dữ liệu thuộc 5 nhóm (từ 4 sàn Binance, Coinbase, Kraken, OKX cùng nhật ký sự kiện ERC-20 trên Ethereum, AWS Public Blockchain, OFAC SDN, MEW Darklist, bộ nhãn Sapienza D4 và GDELT 2.0) qua 13 chủ đề Kafka, giải quyết triệt để các bẫy dữ liệu bẩn như đảo chiều \texttt{taker\_side}, chuyển đổi độ phân giải dấu thời gian năm 2025, chuẩn hóa thập phân token ERC-20, thu hồi khi tái tổ chức khối (\emph{chain reorg}), khử trùng lặp có giới hạn thời gian sống (TTL), và phép nối thời điểm quá khứ gần nhất (\emph{as-of join}) chống rò rỉ dữ liệu trên tầng Lakehouse Apache Iceberg. Về mặt phương pháp luận, CryptoGuard kết hợp năm thành phần: (i) tổng hợp cửa sổ trượt không chồng lấp theo thời gian sự kiện kèm bộ ước lượng nền thích nghi \emph{7-day Seasonal Redis + Welford/EWMA} có sàn độ lệch chuẩn; (ii) hệ luật đa hành vi kèm tương quan hồ sơ vụ việc (\emph{case correlation}); (iii) thuật toán lan truyền vết bẩn đa bước có trọng số USD kết hợp PageRank và dừng tại ví nóng sàn; (iv) cầu nối trực tuyến \texttt{EthInflowTracker} liên kết dòng nạp bẩn on-chain với cảnh báo pump off-chain; và (v) mô hình học máy lai (\emph{Isolation Forest}, \emph{XGBoost}) kèm AI giải thích được (\emph{SHAP / gain $\times$ z-deviation}). Kiểm chứng ngoại tuyến cho thấy toàn bộ 19 bài kiểm thử đơn vị và tích hợp đều đạt, thuật toán đồ thị đa bước đạt $\text{ROC-AUC} = 1.0000$ và $\text{Precision@25} = 1.0000$ (vượt xa baseline 1-hop với $\text{ROC-AUC} = 0.6667$), trong khi bộ phát hiện lai đạt $\text{F1} = 1.0000$ với độ trễ phát hiện trung vị $65{,}3\text{ s}$ trên tập kiểm thử tách theo thời gian.
+
+\medskip
+\noindent\textbf{Từ khóa:} Thao túng thị trường tiền mã hóa; Pump-and-dump; Wash trading; Chống rửa tiền on-chain (AML/KYT); Kiến trúc Lambda/Lakehouse; Apache Flink; Apache Iceberg; Lan truyền vết bẩn đồ thị; AI giải thích được.
+\end{abstract}
+
+\begin{center}
+\begin{minipage}{0.94\textwidth}
+\small\textbf{Abstract.} \textit{Cryptocurrency markets operate continuously across fragmented centralized exchanges (CEXs) and permissionless blockchains, exposing participants to coordinated pump-and-dump schemes, wash trading, order-book spoofing, and multi-hop on-chain money laundering into exchange deposit wallets. We present \textbf{CryptoGuard}, a unified Big Data surveillance platform built on a Lambda/Lakehouse architecture with a real-time feedback loop. Its data processing layer ingests 10 heterogeneous streaming and batch sources across 4 CEXs, Ethereum ERC-20 logs, sanction/scam lists, and GDELT news, resolving real-world dirty-data traps including inverted maker/taker semantics, microsecond timestamp shifts, ERC-20 spoofed tokens, blockchain reorganizations, and leakage-free historical as-of joins over Apache Iceberg. Its detection methodology integrates event-time tumbling windows, seasonal-plus-EWMA adaptive baselines, multi-behavior rules, USD-weighted multi-hop taint propagation with PageRank, a real-time on-chain-to-off-chain inflow bridge, and hot-reloaded hybrid ML models (Isolation Forest and XGBoost) with SHAP/heuristic explainability. Offline benchmark validation confirms all 19 automated tests pass, multi-hop taint achieves $\text{ROC-AUC}=1.0000$ against $0.6667$ for 1-hop neighbors, and the hybrid detector achieves $\text{F1}=1.0000$ at $65.3\text{ s}$ median detection delay on chronologically split evaluation windows.}
+\end{minipage}
+\end{center}
+
+\newpage
+\tableofcontents
+\listoffigures
+\listoftables
+\newpage
+
+% =============================================================================
+% Các chương chính
+% =============================================================================
+\input{sections/01_introduction}
+\input{sections/02_system_architecture}
+\input{sections/03_data_processing}
+\input{sections/04_methodology}
+\input{sections/05_experiments_results}
+\input{sections/06_conclusion}
+
+% =============================================================================
+% Tài liệu tham khảo
+% =============================================================================
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}

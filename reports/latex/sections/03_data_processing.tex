@@ -1,0 +1,243 @@
+% =============================================================================
+% Chương 3: Xử lý Dữ liệu (Data Processing) — Trọng tâm chuyên sâu
+% =============================================================================
+\section{Xử lý Dữ liệu}
+\label{sec:data_processing}
+
+Trong các hệ thống giám sát tài chính đa nguồn, chất lượng mô hình phát hiện phụ thuộc trực tiếp vào độ chính xác của lớp xử lý dữ liệu đầu vào. Chương này trình bày toàn bộ chuỗi xử lý dữ liệu của CryptoGuard từ hợp đồng dữ liệu (\emph{data contracts}), chuẩn hóa luồng thời gian thực, kiểm soát lỗi và dữ liệu đến trễ, cho tới đường ống Lakehouse Medallion trên Apache Spark và Apache Iceberg.
+
+\subsection{Hệ sinh thái nguồn dữ liệu và Hợp đồng dữ liệu}
+\label{subsec:data_sources_contracts}
+
+CryptoGuard tích hợp 10 nguồn dữ liệu thuộc 5 nhóm chức năng khác nhau (Bảng~\ref{tab:data_sources}), kết hợp cả dữ liệu phát trực tiếp (\emph{live streaming}), dữ liệu lịch sử khối lượng lớn (\emph{historical batch}), tập nhãn sự thật gốc (\emph{ground truth}), và ngữ cảnh tin tức vĩ mô.
+
+\begin{table}[htbp]
+\centering
+\caption{Phân loại 5 nhóm nguồn dữ liệu trong hệ sinh thái CryptoGuard.}
+\label{tab:data_sources}
+\small
+\begin{tabularx}{\textwidth}{L{1.8cm} L{2.8cm} L{2.6cm} L{2.1cm} Y}
+\toprule
+\textbf{Nhóm} & \textbf{Nguồn dữ liệu} & \textbf{Giao thức / Định dạng} & \textbf{Tần suất} & \textbf{Vai trò trong hệ thống} \\
+\midrule
+\multirow{3}{1.8cm}{\textbf{A: Thời gian thực}}
+ & A1: Binance WS & WebSocket JSON (\texttt{@trade}, \texttt{@depth20}) & Tức thời ($\sim$ms) & Luồng khớp lệnh chính và sổ lệnh sâu 20 mức \\
+ & A2: Coinbase, Kraken v2, OKX v5 & WebSocket JSON & Tức thời ($\sim$ms) & Đối chiếu đa sàn (\emph{Cross-Venue Divergence}) \\
+ & A3: Ethereum Public RPC & WSS \texttt{eth\_subscribe} (\texttt{logs}) & Theo block ($\sim$12 s) & Sự kiện chuyển khoản ERC-20 (USDT, USDC) \\
+\midrule
+\textbf{B: Lịch sử CEX}
+ & B1: Binance Vision & HTTPS \texttt{.zip} (CSV không header) + \texttt{.CHECKSUM} & Hằng ngày (01:00 UTC) & Backfill giao dịch và nến 1 phút (\texttt{klines\_1m}); replay \\
+\midrule
+\textbf{C: Lịch sử On-chain}
+ & C1: AWS Public Blockchain & S3 Parquet (\texttt{eth/token\_transfers}) & Hằng ngày & Xây dựng đồ thị dòng tiền lịch sử nhiều bước \\
+\midrule
+\multirow{3}{1.8cm}{\textbf{D: Nhãn chuẩn (GT)}}
+ & D1--D3: OFAC SDN, MEW Darklist, OpenSanctions & XML, JSON & Hằng ngày & Tập hạt giống ví bị trừng phạt / lừa đảo ($\mathcal{L}_t$) \\
+ & D4: Sapienza P\&D Dataset & CSV / JSON & Tĩnh / Nạp lô & Nhãn các vụ bơm--xả giá thực tế (\texttt{silver.pump\_events}) \\
+ & D5: Elliptic Dataset & CSV (\emph{edgelist, classes}) & Kiểm chứng & Benchmark học thuật cho thuật toán đồ thị AML \\
+\midrule
+\multirow{2}{1.8cm}{\textbf{E: Ngữ cảnh \& Tham chiếu}}
+ & E1: GDELT 2.0 GKG & HTTPS \texttt{.zip} & Mỗi 15 phút & Xác định tin tức thật (\texttt{NEWS\_CONTEXT} vs \texttt{NO\_NEWS}) \\
+ & E2: Bảng tham chiếu & CSV / YAML (\texttt{pairs.yaml}, \texttt{token\_registry}, \texttt{exchange\_wallets}) & Khi cập nhật & Ánh xạ tên cặp, số thập phân token, ví nóng sàn \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Danh mục tài sản giám sát (\texttt{config/pairs.yaml}):} Hệ thống theo dõi 20 đồng tài sản gốc trên 4 sàn giao dịch với 3 tầng vốn hóa:
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{Nhóm vốn hóa lớn (\texttt{large}, 6 đồng):} \texttt{BTC}, \texttt{ETH}, \texttt{SOL}, \texttt{XRP}, \texttt{BNB}, \texttt{DOGE} --- đóng vai trò nhóm đối chứng có thanh khoản sâu, áp dụng ngưỡng cảnh báo siết chặt gấp đôi.
+    \item \textbf{Nhóm vốn hóa vừa (\texttt{mid}, 4 đồng):} \texttt{ADA}, \texttt{AVAX}, \texttt{LINK}, \texttt{SUI}.
+    \item \textbf{Nhóm vốn hóa nhỏ / meme (\texttt{small}, 10 đồng):} \texttt{PEPE}, \texttt{SHIB}, \texttt{FLOKI}, \texttt{BONK}, \texttt{WIF}, \texttt{TURBO}, \texttt{MEME}, \texttt{PEOPLE}, \texttt{NEIRO}, \texttt{BOME} --- đối tượng mục tiêu dễ bị thao túng bơm -- xả giá.
+\end{itemize}
+Các đồng tiền định giá neo USD (\texttt{usd\_like\_quotes}) gồm \texttt{USD}, \texttt{USDT}, \texttt{USDC}, \texttt{FDUSD} được quy đổi trực tiếp theo tỷ giá $1{:}1$ sang \texttt{quote\_qty\_usd} trên đường nóng (\emph{hot path}).
+
+\paragraph{Hợp đồng Kafka Topics và Lược đồ Avro:} Toàn bộ lớp truyền tin dùng chuẩn JSON UTF-8 định nghĩa thống nhất trong \texttt{common/topics.py} và được đối chiếu tự động qua hai lược đồ Avro (\texttt{common/avro/canonical\_trade.v2.avsc} gồm 16 trường; \texttt{alert.v1.avsc} gồm 17 trường). Bảng~\ref{tab:kafka_topics} liệt kê 13 chủ đề Kafka cùng khóa phân vùng (\emph{message key}) nhằm đảm bảo tính tuần tự cục bộ theo cặp giao dịch hoặc đồng tài sản. Ở tầng thu thập thô, mọi collector đều tuân thủ nguyên tắc bất biến: không sửa đổi payload gốc mà chỉ bọc trong phong bì \texttt{RawEnvelope} gồm 6 trường (\texttt{source}, \texttt{channel}, \texttt{ingest\_ts}, \texttt{ingest\_ts\_ms}, \texttt{collector\_id}, \texttt{payload}).
+
+\begin{table}[htbp]
+\centering
+\caption{Đặc tả 13 chủ đề Apache Kafka và quy tắc khóa phân vùng (\texttt{common/topics.py}).}
+\label{tab:kafka_topics}
+\small
+\begin{tabularx}{\textwidth}{L{3.7cm} L{2.4cm} c c Y}
+\toprule
+\textbf{Chủ đề (Topic)} & \textbf{Message Key} & \textbf{Partitions} & \textbf{Lưu giữ} & \textbf{Vai trò luồng dữ liệu} \\
+\midrule
+\texttt{raw.trades.\{binance, coinbase, kraken, okx\}} & Mã cặp gốc sàn (\texttt{PEPEUSDT}, \dots) & 6 & 7 ngày & Phong bì thô từ 4 sàn CEX gửi vào Normalizer và S3 Sink \\
+\texttt{raw.depth.binance} & Mã cặp gốc sàn & 6 & 3 ngày & Ảnh chụp sổ lệnh 20 mức giá mỗi giây cho Spoofing \\
+\texttt{raw.eth.transfers} & \texttt{token\_address} & 3 & 7 ngày & Log sự kiện \texttt{Transfer} ERC-20 từ Ethereum RPC \\
+\texttt{canonical.trades} & Mã chuẩn (\texttt{PEPE-USDT}) & 6 & 7 ngày & Giao dịch đã chuẩn hóa (\texttt{CanonicalTrade} v2) \\
+\texttt{canonical.eth.transfers} & \texttt{token\_address} & 3 & 7 ngày & Chuyển khoản ERC-20 đã giải mã và chuẩn hóa \\
+\texttt{features.symbol\_1m} & \texttt{exchange:symbol} & 3 & 7 ngày & Vector đặc trưng cửa sổ 60 s và 300 s sau đóng nến \\
+\texttt{alerts} & \texttt{symbol} & 3 & 30 ngày & Cảnh báo gian lận kèm \texttt{reasons} và \texttt{case\_id} \\
+\texttt{dlq.trades}, \texttt{dlq.eth} & \texttt{source} & 3 & 14 ngày & Bản ghi hỏng/sai lược đồ để thống kê Data Quality \\
+\texttt{late.trades} & Mã chuẩn (\texttt{symbol}) & 3 & 7 ngày & Giao dịch đến trễ vượt quá giới hạn \emph{watermark} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Chuẩn hóa luồng và Giải quyết 5 ``bẫy dữ liệu bẩn''}
+\label{subsec:normalization_traps}
+
+Module \texttt{streaming/normalizer/adapters.py} hiện thực hóa các hàm thuần túy (\emph{pure functions}) \texttt{adapt()} và \texttt{adapt\_eth\_transfer()}, được dùng chung tuyệt đối giữa trình chạy cục bộ Python và tác vụ phân tán PyFlink. Thiết kế này loại bỏ hoàn toàn sai lệch logic giữa môi trường thử nghiệm và môi trường vận hành, đồng thời xử lý triệt để năm bẫy dữ liệu thực tế sau:
+
+\paragraph{Bẫy 1 --- Ngữ nghĩa đảo ngược của chiều giao dịch (\texttt{taker\_side}):} Trong phát hiện bơm giá, hệ thống bắt buộc phải đo tỷ trọng của bên \emph{chủ động khớp lệnh} (\emph{taker}), bởi nhóm bơm giá sử dụng lệnh thị trường để vét sạch thanh khoản bên bán đang treo sẵn (\emph{maker}). Tuy nhiên, các sàn lại quy ước trường chiều giao dịch hoàn toàn khác nhau (Bảng~\ref{tab:cex_adapters}). Cụ thể, Binance gửi cờ boolean \texttt{m} (\texttt{isBuyerMaker}): khi \texttt{m = true}, người mua là maker nên taker là người bán (\texttt{sell}); ngược lại Coinbase gửi chuỗi \texttt{side} biểu thị lệnh \emph{maker} trên sổ lệnh, do đó \texttt{side = "buy"} phải ánh xạ thành \texttt{taker\_side = "sell"} và ngược lại. Kraken v2 và OKX v5 trả trực tiếp chiều taker.
+
+\begin{table}[htbp]
+\centering
+\caption{Đối chiếu lược đồ thô và quy tắc chuẩn hóa 4 sàn CEX trong \texttt{adapters.py}.}
+\label{tab:cex_adapters}
+\small
+\begin{tabularx}{\textwidth}{L{1.8cm} L{2.5cm} L{2.2cm} L{2.8cm} Y}
+\toprule
+\textbf{Sàn} & \textbf{Tên cặp mẫu} & \textbf{Định dạng giờ} & \textbf{Trường chiều lệnh} & \textbf{Quy tắc ánh xạ \texttt{taker\_side}} \\
+\midrule
+Binance & \texttt{PEPEUSDT} & Epoch ms (hoặc $\mu\text{s}$ từ 2025) & \texttt{m} (\texttt{isBuyerMaker}) & \texttt{m == True} $\to$ \texttt{"sell"}; \texttt{m == False} $\to$ \texttt{"buy"} \\
+Coinbase & \texttt{BTC-USD} & ISO-8601 UTC & \texttt{side} (chiều Maker) & \texttt{"buy"} $\to$ \texttt{"sell"}; \texttt{"sell"} $\to$ \texttt{"buy"} \\
+Kraken v2 & \texttt{XBT/USD} $\to$ \texttt{BTC-USD} & ISO-8601 UTC & \texttt{side} (chiều Taker) & Giữ nguyên; đổi bí danh \texttt{XBT}$\to$\texttt{BTC}, \texttt{XDG}$\to$\texttt{DOGE} \\
+OKX v5 & \texttt{BTC-USDT} & Chuỗi số epoch ms (\texttt{ts}) & \texttt{side} (chiều Taker) & Giữ nguyên; hỗ trợ gói mảng \texttt{data[]} và fallback \texttt{arg.instId} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Bẫy 2 --- Định dạng CSV lịch sử Binance Vision và bước nhảy độ phân giải thời gian 2025:} Các tệp \texttt{.zip} từ \texttt{data.binance.vision} không chứa dòng tiêu đề cột (\emph{no header}) và bắt buộc phải đối chiếu mã băm SHA-256 với tệp \texttt{.CHECKSUM} trước khi lưu Bronze (\texttt{batch/ingest/binance\_vision.py}). Đặc biệt, kể từ ngày 01/01/2025, dữ liệu Spot của Binance chuyển từ epoch mili-giây (13 chữ số) sang epoch micro-giây (16 chữ số). Nếu không chuẩn hóa độ lớn bằng hàm \texttt{to\_epoch\_ms()}, dấu thời gian sẽ bị hiểu nhầm thành năm $56{,}000+$ và phá hỏng toàn bộ cửa sổ thời gian sự kiện.
+
+\paragraph{Bẫy 3 --- Giải mã log ERC-20 và chống token giả mạo trên Ethereum:} Trên Ethereum, bộ thu thập \texttt{ingest/collectors/eth.py} đăng ký \texttt{eth\_subscribe} lọc theo chữ ký cố định của sự kiện \texttt{Transfer(address,address,uint256)}:
+\begin{equation}
+\texttt{topic0} = \mathrm{keccak256}(\texttt{"Transfer(address,address,uint256)"}) = \texttt{0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef}.
+\end{equation}
+Địa chỉ ví gửi và nhận được trích xuất từ 40 ký tự hex cuối của \texttt{topics[1]} và \texttt{topics[2]} (làm sạch về chữ thường chuẩn \texttt{0x...}), trong khi trường \texttt{data} hệ 16 được chia cho $10^{\text{decimals}}$. Do bất kỳ cá nhân nào cũng có thể triển khai một hợp đồng giả mạo mang tên \texttt{"USDT"} và do hệ thống thập phân khác biệt giữa các token (\texttt{USDT}/\texttt{USDC} có $\text{decimals}=6$, \texttt{WBTC} là $8$, \texttt{FLOKI} là $9$, còn \texttt{DAI}/\texttt{WETH}/\texttt{PEPE} là $18$), hệ thống chỉ chấp nhận các địa chỉ hợp đồng có trong danh bạ xác thực \texttt{token\_registry.csv} (13 token chính thức) để tránh sai số quy đổi lên tới $10^{12}$ lần.
+
+\paragraph{Bẫy 4 --- Thu hồi sự kiện tái tổ chức nhánh khối (\emph{Chain Reorg}):} Khi hai nút Ethereum tạo nhánh cạnh tranh và mạng lưới chọn nhánh dài hơn, các log thuộc block bị loại bỏ sẽ được node RPC phát lại kèm cờ \texttt{removed = true}. Thay vì bỏ qua, cả collector lẫn normalizer đều bảo toàn cờ \texttt{removed} xuống \texttt{canonical.eth.transfers} để các bộ tiêu thụ phía sau (như \texttt{EthInflowTracker}) phát lệnh thu hồi (\emph{retract}) giao dịch nạp tiền khỏi bộ nhớ đệm rủi ro.
+
+\paragraph{Bẫy 5 --- Lỗi phân tích kiểu số, NaN/Inf và tách biệt luồng lỗi:} Mọi trường giá (\texttt{price}) và khối lượng (\texttt{qty}) được kiểm tra loại trừ boolean, \texttt{NaN}, $\pm\infty$ và giá trị $\le 0$; mọi bản ghi vi phạm ném ngoại lệ \texttt{SchemaError} có tiền tố chuẩn hóa (\texttt{MISSING\_FIELD}, \texttt{BAD\_NUMBER}, \texttt{BAD\_SIDE}, \texttt{BAD\_SYMBOL}, \texttt{BAD\_EVENT\_TS}, \texttt{BAD\_ETH\_LOG}) để chuyển hướng vào DLQ.
+
+\subsection{Khử trùng lặp, Phát hiện Gap, Watermark và Dead Letter Queue}
+\label{subsec:dedup_gap_dlq}
+
+Sau bước chuyển đổi lược đồ, tầng Normalizer thực hiện bốn cơ chế bảo vệ tính toàn vẹn luồng:
+
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{Khử trùng lặp có thời hạn sống (TTL Deduplication):} Mỗi giao dịch CEX được gán khóa định danh duy nhất $\text{event\_id} = \text{``\{exchange\}:\{native\_symbol\}:\{trade\_id\}''}$ (còn với Ethereum là $\text{``\{tx\_hash\}:\{log\_index\}''}$). Khi collector mất kết nối và nối lại, các bản ghi trùng ở phần giao thoa bị loại bỏ trong cửa sổ $\text{TTL} = 10\text{ phút}$ ($600{,}000\text{ ms}$):
+    \begin{itemize}[leftmargin=1.2em]
+        \item Trong \texttt{local\_runner.py}: sử dụng cấu trúc \texttt{TtlDedupSet} dựa trên \texttt{OrderedDict} với chi phí dọn hết hạn ở đầu hàng đợi $O(1)$ và giới hạn trần $\text{max\_size} = 500{,}000$ khóa chống tràn RAM.
+        \item Trong \texttt{streaming/normalizer/flink\_job.py}: phân luồng \texttt{key\_by(event\_id)} kết hợp \texttt{KeyedProcessFunction} và \texttt{ValueState<Boolean>} gắn \texttt{StateTtlConfig(10 phút)} trên backend RocksDB, kèm cơ chế \emph{checkpoint} định kỳ $30\text{ s}$ để đảm bảo tính duy nhất ngay cả khi TaskManager khởi động lại.
+    \end{itemize}
+    \item \textbf{Theo dõi khoảng trống chuỗi (\emph{Gap Detection}):} Trên bốn sàn CEX, \texttt{trade\_id} của từng cặp giao dịch là dãy số nguyên tăng đơn điệu. Bộ theo dõi \texttt{TradeGapTracker} (\texttt{streaming/normalizer/gaps.py}) ghi nhận định danh số lớn nhất đã thấy $\text{prev}$ theo từng khóa $(\text{exchange}, \text{native\_symbol})$; khi xuất hiện $\text{tid} > \text{prev} + 1$, số lượng giao dịch bị thất lạc là $\text{gap} = \text{tid} - \text{prev} - 1$. Ngược lại, bản ghi đến sai thứ tự ($\text{tid} \le \text{prev}$) không làm lùi mốc $\text{prev}$. Khoảng trống này kích hoạt cờ \texttt{incomplete = true} trên cửa sổ tương ứng và cộng vào bộ đếm Prometheus \texttt{cg\_collector\_gaps\_total} phục vụ báo cáo O7.
+    \item \textbf{Hàng đợi thư chết (DLQ) hợp nhất trong PyFlink:} Tác vụ PyFlink sử dụng \texttt{OutputTag("dlq-trades")} để rẽ nhánh các bản ghi lỗi sang \texttt{dlq.trades} (với key là \texttt{source}) mà không làm gián đoạn luồng chính. Đặc biệt, cả hai đầu ra \texttt{canonical.trades} (key = \texttt{symbol}) và \texttt{dlq.trades} (key = \texttt{source}) được gắn vào cùng một \texttt{StatementSet} của Flink Table API, khắc phục lỗi rớt sink DLQ khi trộn lẫn DataStream sink và Table execution.
+    \item \textbf{Đồng hồ sự kiện và Watermark:} Flink và \texttt{TumblingWindowAggregator} sử dụng chiến lược \texttt{BoundedOutOfOrderness} với độ trễ cho phép $\Delta_w = 5\text{ s}$ dựa trên \texttt{event\_ts\_ms}. Các giao dịch đến trễ hơn watermark của cửa sổ đã khóa sổ được đẩy sang chủ đề \texttt{late.trades} nhằm tránh làm sai lệch các đặc trưng đã phát hành.
+\end{enumerate}
+
+\subsection{Quy trình Lakehouse Medallion và Điều phối Airflow}
+\label{subsec:lakehouse_medallion}
+
+Toàn bộ dữ liệu thô và kết quả chuẩn hóa được lưu trữ dài hạn theo kiến trúc \textbf{Medallion (Bronze $\to$ Silver $\to$ Gold)} trên hệ sinh thái MinIO (S3) và Apache Iceberg (catalog tên \texttt{lake}, metadata JDBC lưu trên PostgreSQL, kho Parquet lưu tại \texttt{s3://warehouse/}). Bảng~\ref{tab:iceberg_tables} tóm tắt 13 bảng Iceberg và chiến lược phân vùng tối ưu hóa truy vấn.
+
+\begin{table}[htbp]
+\centering
+\caption{Danh mục 13 bảng Apache Iceberg trong catalog \texttt{lake} của CryptoGuard.}
+\label{tab:iceberg_tables}
+\small
+\begin{tabularx}{\textwidth}{L{1.4cm} L{3.6cm} L{2.2cm} Y}
+\toprule
+\textbf{Tầng} & \textbf{Tên bảng Iceberg} & \textbf{Phân vùng} & \textbf{Các trường trọng yếu và Nguồn tạo} \\
+\midrule
+\multirow{3}{1.4cm}{\textbf{Ref}}
+ & \texttt{lake.ref.symbol\_map} & Không & \texttt{exchange, native\_symbol, symbol, base, quote} (\texttt{ref\_tables.py}) \\
+ & \texttt{lake.ref.token\_registry} & Không & \texttt{token\_address, symbol, decimals, is\_stable} \\
+ & \texttt{lake.ref.exchange\_wallets} & Không & \texttt{address, exchange, label, source} \\
+\midrule
+\multirow{5}{1.4cm}{\textbf{Silver}}
+ & \texttt{lake.silver.trades} & \texttt{(exchange, date)} & Giao dịch sạch chuẩn v2 (\texttt{silver\_trades.py}) \\
+ & \texttt{lake.silver.minute\_price} & \texttt{days(minute\_ts)} & \texttt{token, minute\_ts, price\_usd} (\texttt{silver\_minute\_price.py}) \\
+ & \texttt{lake.silver.token\_transfers\_usd} & \texttt{date} & Chuyển khoản ERC-20 đã quy đổi USD (\texttt{silver\_token\_transfers.py}) \\
+ & \texttt{lake.silver.labels} & Không & \texttt{address, chain, label\_type, confidence, valid\_from, valid\_to} \\
+ & \texttt{lake.silver.pump\_events} & Không & \texttt{pump\_id, exchange, symbol, announced\_at, source} \\
+\midrule
+\multirow{5}{1.4cm}{\textbf{Gold}}
+ & \texttt{lake.gold.symbol\_minute\_features} & \texttt{date} & Đặc trưng 1m, \texttt{baseline\_*}, \texttt{volume\_z}, \texttt{qty\_entropy} \\
+ & \texttt{lake.gold.wallet\_edges} & Không & \texttt{src, dst, total\_usd, tx\_count, first\_ts, last\_ts} \\
+ & \texttt{lake.gold.wallet\_risk} & Không & \texttt{address, risk\_score, taint\_score, hops\_to\_bad, path, pagerank, \dots} \\
+ & \texttt{lake.gold.pump\_cases} & Không & \texttt{case\_id, exchange, symbol, is\_true\_pump, matched\_pump\_id} \\
+ & \texttt{lake.gold.dq\_daily} & \texttt{date} & \texttt{source, records, dup\_pct, schema\_error\_pct, gaps, p95\_lag\_ms, dlq\_count} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Trong chuỗi biến đổi từ Bronze lên Silver, ba bài toán kỹ thuật phức tạp được giải quyết một cách lũy đẳng (\emph{idempotent}) thông qua cơ chế \texttt{overwritePartitions()}:
+
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{Giải nén song song và khử trùng lặp giao dịch (\texttt{silver\_trades.py}):} Vì Spark \texttt{read.csv} không tự bung nén tệp \texttt{.zip}, job đọc luồng byte nhị phân qua \texttt{spark.read.format("binaryFile")} và giải nén song song trên từng phân vùng RDD (\texttt{mapPartitions}), có thể hợp nhất thêm dữ liệu thời gian thực từ \texttt{bronze/kafka/canonical.trades/} qua cờ \texttt{--include-kafka-sink}. Phép khử trùng lặp sử dụng cửa sổ:
+    \begin{equation}
+    \mathrm{Window}.\mathrm{partitionBy}(\texttt{"exchange"}, \texttt{"symbol"}, \texttt{"trade\_id"}).\mathrm{orderBy}(\texttt{event\_ts\_ms}\;\mathrm{DESC})
+    \end{equation}
+    và giữ hàng có $\text{row\_number} = 1$. Khóa \texttt{symbol} trong \texttt{partitionBy} là bắt buộc vì trên Binance, \texttt{trade\_id} chỉ duy nhất trong phạm vi từng cặp giao dịch; việc bỏ sót \texttt{symbol} sẽ làm mất oan giao dịch hợp lệ của các cặp khác.
+    \item \textbf{Phép nối As-of chống rò rỉ dữ liệu (\texttt{silver\_token\_transfers.py}):} Sau khi ánh xạ linh hoạt tên cột Parquet của AWS, parse giá trị thập phân lớn hoặc chuỗi hex \texttt{0x...} và \emph{broadcast join} với \texttt{lake.ref.token\_registry} để lọc token hợp lệ, hệ thống cần quy đổi các token biến động giá (như WETH, WBTC, SHIB, PEPE) sang USD. Để tránh chi phí nhân chéo hàng triệu giao dịch với bảng giá phút và tuyệt đối không dùng giá tương lai (\emph{look-ahead leakage}), job trích xuất tập cặp duy nhất $(\text{token\_symbol}, \text{transfer\_minute})$ và thực hiện \textbf{Temporal As-of Join} với cửa sổ lùi $24\text{ giờ}$:
+    \begin{equation}
+    p^*(c, t) = \arg\max_{t' \in [t - 24\text{h},\; t]} \bigl\{\, t' \;\big|\; (c, t') \in \texttt{lake.silver.minute\_price} \,\bigr\}.
+    \end{equation}
+    Các đồng stablecoin (\texttt{is\_stable = true}) nhận trực tiếp $\text{amount\_usd} = \text{amount}$.
+    \item \textbf{Hợp nhất nhãn theo thời điểm và phát hiện gỡ bỏ (\texttt{silver\_labels.py}):} Khi đọc chuỗi bản chụp lịch sử của OFAC SDN XML (độ tin cậy $1{,}0$) và MEW Darklist JSON (độ tin cậy $0{,}6$), hàm \texttt{reconcile\_label\_snapshots()} theo dõi vòng đời từng cặp $(\text{address}, \text{chain})$ qua các ngày chụp $d_1 < d_2 < \dots < d_m$. Nếu một địa chỉ xuất hiện tại ngày $d_i$ nhưng biến mất ở bản chụp $d_{i+1}$, hệ thống tự động đóng dấu $\text{valid\_to} = d_{i+1}$ (\emph{delisting}, phản ánh các vụ gỡ lệnh trừng phạt thực tế như Tornado Cash năm 2025) và mở lại $\text{valid\_to} = \text{NULL}$ nếu tái xuất hiện. Khi trùng ở cả hai nguồn, độ tin cậy cao nhất ($1{,}0$) và mốc \texttt{valid\_from} sớm nhất được ưu tiên. Nhờ đó, \texttt{gold\_wallet\_risk.py} thực hiện lọc \emph{point-in-time} chính xác khi chạy lại lịch sử bất kỳ ngày nào trong quá khứ.
+\end{enumerate}
+
+\paragraph{Điều phối Airflow và Chỉ số Chất lượng Dữ liệu (O7):} Toàn bộ tiến trình Batch được điều phối bởi ba Airflow DAG: (i) \texttt{cryptoguard\_daily\_bronze\_ingest} (01:00 UTC) tải 5 nguồn thô về MinIO; (ii) \texttt{cryptoguard\_daily\_lakehouse\_etl} (02:00 UTC, Hình~\ref{fig:lakehouse_etl}) thực thi đồ thị phụ thuộc \texttt{ref} $\to$ \texttt{silver} $\to$ \texttt{gold} và đẩy kết quả sang Redis/MongoDB; và (iii) \texttt{cryptoguard\_gdelt\_15m\_ingest} (mỗi 15 phút) trích xuất lượt nhắc tới 20 đồng coin trong GDELT 2.0 GKG để cập nhật khóa Redis \texttt{news:recent:\{base\}} (TTL 6 giờ). Cuối ngày, \texttt{dq\_daily.py} tổng hợp báo cáo O7 vào \texttt{lake.gold.dq\_daily} và MongoDB \texttt{dq\_reports} với các công thức:
+\begin{equation}
+\text{dup\_pct} = \frac{100 \cdot N_{\text{dup}}}{\max(1, N_{\text{rec}} + N_{\text{err}})},\quad
+\text{schema\_error\_pct} = \frac{100 \cdot N_{\text{err}}}{\max(1, N_{\text{rec}} + N_{\text{err}})},\quad
+\text{lag}_{95} = P_{95}\bigl(\max(0, t_{\text{ingest}} - t_{\text{event}})\bigr).
+\end{equation}
+
+\begin{figure}[htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    node distance=0.6cm and 0.65cm,
+    job/.style={draw=cgBlue, rounded corners=3pt, fill=blue!5, minimum height=0.72cm, minimum width=2.4cm, align=center, font=\scriptsize, thick},
+    gold/.style={job, draw=cgTeal, fill=teal!8},
+    sink/.style={job, draw=cgAmber, fill=orange!10},
+    arr/.style={-{Stealth[length=2mm]}, thick, draw=cgSlate}
+]
+\node[job] (ref) {\texttt{ref\_tables}\\(\texttt{symbol\_map}, \texttt{token\_registry},\\ \texttt{exchange\_wallets})};
+
+\node[job, right=0.8cm of ref, yshift=1.45cm] (strades) {\texttt{silver\_trades}\\(Zip + Kafka JSONL)};
+\node[job, right=0.8cm of ref, yshift=0.48cm] (sprice) {\texttt{silver\_minute\_price}\\(Binance klines 1m)};
+\node[job, right=0.8cm of ref, yshift=-0.48cm] (slabels) {\texttt{silver\_labels}\\(OFAC + Darklist)};
+\node[job, right=0.8cm of ref, yshift=-1.45cm] (spump) {\texttt{silver\_pump\_events}\\(Sapienza D4)};
+
+\node[job, right=0.8cm of sprice] (seth) {\texttt{silver\_token\_transfers}\\(AWS ETH + As-of Join)};
+
+\node[gold, right=1.0cm of strades] (gfeat) {\texttt{gold\_symbol\_features}\\(1m features + 7d baseline)};
+\node[gold, right=0.85cm of seth] (gedges) {\texttt{gold\_wallet\_edges}\\(30d directed USD)};
+\node[gold, right=0.85cm of slabels] (grisk) {\texttt{gold\_wallet\_risk}\\(Taint + PageRank)};
+\node[gold, right=1.0cm of spump] (gcases) {\texttt{gold\_pump\_cases}\\(Khớp Mongo vs D4)};
+\node[gold, above=0.45cm of gfeat] (gdq) {\texttt{dq\_daily}\\(O7 Data Quality)};
+
+\node[sink, right=0.75cm of gfeat] (rbase) {Redis \texttt{baseline:*}};
+\node[sink, right=0.75cm of grisk] (rrisk) {Redis \texttt{wallet\_risk:*}\\ \& \texttt{wallet\_neighbors:*}};
+\node[sink, right=0.75cm of gdq] (mdq) {MongoDB \texttt{dq\_reports}};
+
+\draw[arr] (ref) -- (strades);
+\draw[arr] (ref) -- (sprice);
+\draw[arr] (ref) -- (slabels);
+\draw[arr] (ref) -- (spump);
+\draw[arr] (ref.east) -- ++(0.35,0) |- (grisk.west);
+
+\draw[arr] (ref) -- (seth);
+\draw[arr] (sprice) -- (seth);
+
+\draw[arr] (strades) -- (gfeat);
+\draw[arr] (seth) -- (gedges);
+\draw[arr] (gedges) -- (grisk);
+\draw[arr] (slabels) -- (grisk);
+\draw[arr] (spump) -- (gcases);
+
+\draw[arr] (strades.north) |- (gdq.west);
+\draw[arr] (seth.north east) |- (gdq.west);
+
+\draw[arr] (gfeat) -- (rbase);
+\draw[arr] (grisk) -- (rrisk);
+\draw[arr] (gdq) -- (mdq);
+\end{tikzpicture}
+}
+\caption{Đồ thị phụ thuộc của Airflow DAG \texttt{cryptoguard\_daily\_lakehouse\_etl} (02:00 UTC hằng ngày).}
+\label{fig:lakehouse_etl}
+\end{figure}

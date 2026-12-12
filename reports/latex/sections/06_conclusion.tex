@@ -1,0 +1,17 @@
+% =============================================================================
+% Chương 6: Kết luận và Hướng phát triển
+% =============================================================================
+\section{Kết luận và Hướng phát triển}
+\label{sec:conclusion}
+
+Báo cáo đã trình bày toàn diện thiết kế kiến trúc, quy trình xử lý dữ liệu và phương pháp luận của \textbf{CryptoGuard} --- một nền tảng Dữ liệu lớn giám sát thao túng thị trường tiền mã hóa và truy vết dòng tiền rửa tiền trên chuỗi khối Ethereum. Bằng cách thống nhất mô hình \textbf{Lambda / Lakehouse} (Apache Kafka, Apache Flink, Apache Spark, Apache Iceberg, Apache Airflow và Trino) với vòng phản hồi tốc độ cao qua Redis và MLflow, hệ thống giải quyết đồng thời bài toán phản ứng độ trễ thấp trên luồng sự kiện và bài toán tổng hợp tri thức lịch sử dài hạn.
+
+Hai đóng góp trọng tâm nhất của công trình nằm ở lớp \textbf{Xử lý Dữ liệu} và \textbf{Phương pháp luận}. Ở lớp xử lý dữ liệu, CryptoGuard chuẩn hóa đồng nhất 10 nguồn dữ liệu không đồng nhất, hóa giải các bẫy thực tế như đảo chiều \texttt{taker\_side} giữa Binance/Coinbase/Kraken/OKX, bước nhảy độ phân giải thời gian năm 2025, giải mã ERC-20 kèm lọc token giả mạo, xử lý cờ thu hồi \emph{chain reorg}, khử trùng lặp TTL trên RocksDB, phép nối \emph{as-of join} không rò rỉ tương lai và theo dõi vòng đời gỡ bỏ nhãn OFAC theo thời điểm. Ở lớp phương pháp luận, sự kết hợp giữa cửa sổ thời gian sự kiện độc lập theo cặp, baseline mùa vụ 7 ngày + Welford/EWMA có sàn độ lệch chuẩn, hệ luật đa hành vi, thuật toán lan truyền vết bẩn đa bước có trọng số USD (dừng tại ví sàn), cầu nối trực tuyến \texttt{EthInflowTracker} và bộ phân loại lai Isolation Forest/XGBoost kèm giải thích SHAP tạo thành một dây chuyền phát hiện có tính giải thích cao và khả năng mở rộng phân tán.
+
+Trong giai đoạn tiếp theo, hướng phát triển nghiên cứu sẽ tập trung vào bốn mục tiêu cụ thể:
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{Đánh giá quy mô lớn trên dữ liệu thực tế:} Tiến hành nạp hồi cứu nhiều tháng dữ liệu từ \texttt{data.binance.vision}, \texttt{aws-public-blockchain}, bộ Sapienza D4 và Kaggle Elliptic CSV trên cụm Kubernetes k3s 3--4 nút, đồng thời thực thi các kịch bản kiểm thử hỗn loạn và replay $\times 100$ để thu thập số liệu benchmark hiệu năng đầu-cuối.
+    \item \textbf{Mở rộng mô hình Đồ thị Mạng nơ-ron (GNN):} Kết hợp các đặc trưng cấu trúc và vết bẩn hiện có với kiến trúc \emph{Graph Convolutional Networks} hoặc \emph{GraphSAGE} trên tập dữ liệu Elliptic để nâng cao khả năng tổng quát hóa với các mẫu rửa tiền ẩn danh phức tạp.
+    \item \textbf{Hỗ trợ đa chuỗi và Sàn phi tập trung (DEX):} Tích hợp thêm luồng sự kiện từ các mạng Layer-2, giao thức cầu nối xuyên chuỗi và dữ liệu \texttt{Swap}/\texttt{Mint}/\texttt{Burn} trên các AMM để giám sát toàn diện hành vi kéo thảm (\emph{rug pull}) và chênh lệch giá CEX--DEX.
+    \item \textbf{Học chủ động từ phản hồi điều tra viên:} Tận dụng trạng thái đóng/mở hồ sơ từ API \texttt{PATCH /cases/\{case\_id\}} làm tín hiệu gán nhãn bán tự động (\emph{human-in-the-loop}) để tái huấn luyện định kỳ mô hình XGBoost qua MLflow.
+\end{enumerate}

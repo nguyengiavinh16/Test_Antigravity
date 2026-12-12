@@ -1,0 +1,232 @@
+% =============================================================================
+% Chương 4: Phương pháp luận (Methodology) — Trọng tâm chuyên sâu
+% =============================================================================
+\section{Phương pháp luận}
+\label{sec:methodology}
+
+Phương pháp luận phát hiện gian lận của CryptoGuard kết hợp chặt chẽ năm lớp mô hình: (i) tổng hợp cửa sổ theo thời gian sự kiện và trích xuất đặc trưng vi cấu trúc; (ii) ước lượng mức nền thích nghi hai tầng chống bùng nổ nhiễu; (iii) hệ luật chuyên gia đa hành vi kèm tương quan hồ sơ vụ việc; (iv) thuật toán đồ thị truy vết dòng tiền bẩn on-chain tích hợp cầu nối thời gian thực sang thị trường sàn; và (v) mô hình học máy lai kết hợp AI giải thích được.
+
+\subsection{Tổng hợp Cửa sổ Thời gian Sự kiện và Đặc trưng Vi cấu trúc}
+\label{subsec:window_features}
+
+Trên luồng \texttt{canonical.trades}, bộ gom \texttt{TumblingWindowAggregator} (\texttt{streaming/detector/windows.py}) chia trục thời gian sự kiện (\texttt{event\_ts\_ms}) thành các cửa sổ lật không chồng lấp với hai độ phân giải song song $W \in \{60\text{ s}, 300\text{ s}\}$. Để ngăn hiện tượng lệch đồng hồ giữa các phân vùng Kafka (ví dụ cặp \texttt{BTC-USDT} có mật độ giao dịch cao đi trước \texttt{PEPE-USDT} vài phút trong chế độ replay tua nhanh), hệ thống duy trì đồng hồ sự kiện và mốc \emph{watermark} độc lập cho từng cặp $(e, s)$:
+\begin{equation}
+w_{e,s} = \max_{i \in \mathcal{T}_{e,s}} t_{\text{event}}(i) - \Delta_w, \qquad \Delta_w = 5{,}000\text{ ms}.
+\end{equation}
+Một cửa sổ $[t_0, t_0 + W)$ được khóa sổ ngay khi $w_{e,s} \ge t_0 + W$; mọi giao dịch có $t_{\text{event}} < t_0 + W \le w_{e,s}$ bị đánh dấu \texttt{is\_late = true} và tách sang \texttt{late.trades}. Bên trong mỗi cửa sổ gồm $N$ giao dịch $\{(p_i, q_i, v_i, \text{side}_i, t_i)\}_{i=1}^N$ (với $v_i$ là giá trị USD), hệ thống trích xuất nhóm đặc trưng vĩ mô và vi cấu trúc thị trường:
+\begin{equation}
+\mathrm{VWAP} = \frac{\sum_{i=1}^{N} p_i q_i}{\sum_{i=1}^{N} q_i}, \qquad
+\Delta P\% = \frac{P_{\text{close}} - P_{\text{open}}}{P_{\text{open}}} \times 100\%, \qquad
+r_{\text{buy}} = \frac{\sum_{i=1}^{N} v_i \cdot \mathbb{I}(\text{side}_i = \text{buy})}{\sum_{i=1}^{N} v_i} \in [0, 1],
+\end{equation}
+trong đó $P_{\text{open}}$ và $P_{\text{close}}$ được sắp xếp nghiêm ngặt theo dấu thời gian sự kiện $t_i$ (bất kể thứ tự gói tin đến qua mạng).
+
+Để phát hiện hành vi giao dịch tự động (\emph{wash trading}), hệ thống tính thêm ba chỉ số vi cấu trúc trên tối đa $4{,}096$ mẫu sự kiện gần nhất trong cửa sổ (đã sắp lại theo $(t_i, \text{seq}_i)$):
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{Entropy kích thước lệnh ($H_{\text{qty}}$):} Làm tròn mỗi khối lượng $q_i$ về 4 chữ số có nghĩa để gom thành các giỏ $b \in \mathcal{B}$ (vô hiệu hóa thủ thuật robot thêm nhiễu lẻ $1000{,}0001$ và $1000{,}0002$ nhằm né kiểm tra trùng khít):
+    \begin{equation}
+    H_{\text{qty}} = -\sum_{b \in \mathcal{B}} p_b \log_2 p_b, \qquad p_b = \frac{n_b}{N}.
+    \end{equation}
+    Giao dịch tự nhiên có $H_{\text{qty}}$ cao, trong khi robot tự khớp lặp lại kích thước cố định có $H_{\text{qty}} \to 0$.
+    \item \textbf{Tỷ lệ đảo chiều mua -- bán ($A_{\text{bs}}$) và Hệ số biến thiên khoảng thời gian ($\mathrm{CV}_{\Delta t}$):} Với $\Delta t_i = t_i - t_{i-1}$ ($i \ge 2$):
+    \begin{equation}
+    A_{\text{bs}} = \frac{1}{n-1}\sum_{i=2}^{n} \mathbb{I}(\text{side}_i \ne \text{side}_{i-1}), \qquad
+    \mathrm{CV}_{\Delta t} = \frac{\sqrt{\frac{1}{n-1}\sum_{i=2}^{n}(\Delta t_i - \overline{\Delta t})^2}}{\overline{\Delta t}}.
+    \end{equation}
+    Quá trình ngẫu nhiên Poisson của nhà đầu tư thật cho $\mathrm{CV}_{\Delta t} \approx 1{,}0$, còn robot đặt lệnh định kỳ đều đặn có $\mathrm{CV}_{\Delta t} \to 0$ kèm $A_{\text{bs}}$ cao.
+\end{itemize}
+
+\subsection{Mô hình Baseline Thích nghi và Chuẩn hóa $Z$-Score}
+\label{subsec:baseline}
+
+Khối lượng giao dịch của thị trường tiền mã hóa mang tính mùa vụ mạnh theo giờ và ngày trong tuần. Do đó, ngưỡng cứng theo giá trị USD tuyệt đối sẽ gây bão cảnh báo giả trên các đồng coin lớn hoặc bỏ sót bơm giá trên các đồng thanh khoản thấp. CryptoGuard thiết kế kiến trúc \texttt{CombinedBaselineProvider} (\texttt{streaming/detector/baseline.py}) gồm hai tầng:
+
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{Tầng ưu tiên --- Baseline mùa vụ 7 ngày từ Redis:} Job \texttt{gold\_symbol\_features.py} tính trung bình $\mu_{60}$ và độ lệch chuẩn $\sigma_{60}$ của $\text{volume\_usd}$ trong 7 ngày gần nhất cho từng bộ ba $(\text{exchange}, \text{symbol}, \text{how})$, trong đó chỉ số giờ trong tuần $\text{how} = \text{weekday} \times 24 + \text{hour} \in \{0, \dots, 167\}$ (UTC), rồi đồng bộ vào Redis Hash \texttt{baseline:\{exchange\}:\{symbol\}:\{how\}} (kèm cache RAM TTL $300\text{ s}$). Với cửa sổ $W \neq 60\text{ s}$, giả định tổng các phút độc lập cho phép quy đổi chuẩn:
+    \begin{equation}
+    \mu_W = \mu_{60} \cdot \frac{W}{60}, \qquad \sigma_W = \sigma_{60} \cdot \sqrt{\frac{W}{60}}.
+    \end{equation}
+    \item \textbf{Tầng dự phòng --- Baseline trực tuyến Welford + EWMA:} Khi Redis chưa có dữ liệu hoặc mất kết nối, bộ học trực tuyến luôn chạy ngầm theo cơ chế hai pha: trong $n < 5$ cửa sổ đầu tiên (\emph{warm-up}), áp dụng công thức Welford~\citep{welford1962note} để tính trung bình và phương sai chính xác không thiên lệch; từ cửa sổ $n \ge 5$, chuyển sang cập nhật trượt hàm mũ EWMA theo Finch~\citep{finch2009incremental} với hệ số làm mượt $\alpha = 0{,}2$:
+    \begin{equation}
+    \mu_t = (1-\alpha)\mu_{t-1} + \alpha x_t, \qquad \sigma_t^2 = (1-\alpha)\bigl(\sigma_{t-1}^2 + \alpha(x_t - \mu_{t-1})^2\bigr).
+    \end{equation}
+\end{enumerate}
+
+Đặc biệt, để ngăn rò rỉ dữ liệu cửa sổ hiện tại vào chính ngưỡng nền của nó và tránh chia cho $0$ trên các đồng coin ít thanh khoản (nơi khối lượng đi ngang ổn định khiến $\sigma \to 0$), CryptoGuard tuân thủ hai nguyên tắc: (i) luôn gọi \texttt{get\_baseline()} trước \texttt{observe()}; và (ii) áp đặt \textbf{sàn độ lệch chuẩn hiệu dụng} (\emph{std floor}):
+\begin{equation}
+\sigma_{\text{eff}} = \max\bigl(\sigma,\; 0{,}1\,|\mu|,\; 1{,}0\bigr), \qquad
+z_V = \frac{V_{\text{USD}} - \mu}{\sigma_{\text{eff}}}.
+\end{equation}
+
+\subsection{Hệ luật Phát hiện Đa hành vi và Quản lý Hồ sơ Vụ việc}
+\label{subsec:rules_cases}
+
+Mọi biên độ vượt ngưỡng thô của luật được ánh xạ trơn về đoạn $[0, 1)$ thông qua hàm biên bão hòa (\emph{saturating margin}):
+\begin{equation}
+m(v, \tau) = \frac{\max(0, v - \tau)}{\max(0, v - \tau) + \max(|\tau|, 10^{-6})} \in [0, 1).
+\end{equation}
+Dựa trên hàm này, bốn luật chuyên biệt (\texttt{streaming/detector/rules.py}) và bộ phát hiện spoofing (\texttt{spoofing.py}) hoạt động như sau:
+
+\paragraph{1. Luật Bơm giá (\texttt{PumpRule}):} Áp dụng bộ ba ngưỡng $(\tau_z, \tau_p, \tau_r)$ thích nghi theo tầng vốn hóa $\text{tier}$: với nhóm \texttt{small}/\texttt{mid}, sử dụng $(\tau_z, \tau_p, \tau_r) = (5{,}0,\; 15{,}0\%,\; 0{,}75)$; với nhóm \texttt{large} (như BTC, ETH), hệ thống không bỏ qua hoàn toàn mà nhân đôi độ khắt khe ($M=2$): $\tau_z^{\text{large}} = 10{,}0$, $\tau_p^{\text{large}} = 30{,}0\%$, và cắt đôi phần bù phe bán để giữ xác suất hợp lệ: $\tau_r^{\text{large}} = 1 - (1 - 0{,}75)/2 = 0{,}875$. Khi thỏa mãn đồng thời $z_V > \tau_z$, $\Delta P\% > \tau_p$ và $r_{\text{buy}} > \tau_r$, điểm rủi ro tổng hợp được tính là:
+\begin{equation}
+S_{\text{pump}} = \mathrm{clip}_{[0,1]}\!\Bigl(0{,}52 + 0{,}34\bigl(0{,}40\,m(z_V, \tau_z) + 0{,}40\,m(\Delta P\%, \tau_p) + 0{,}20\,m_{\text{taker}}\bigr) + \beta_{\text{tier}} + \beta_{\text{onchain}} + \beta_{\text{cv}} + \beta_{\text{news}}\Bigr),
+\end{equation}
+trong đó $m_{\text{taker}} = \mathrm{clip}_{[0,1]}\!\bigl(\frac{r_{\text{buy}} - \tau_r}{1 - \tau_r}\bigr)$, thưởng tầng thanh khoản mỏng $\beta_{\text{tier}} \in \{0{,}03\;(\text{small}),\; 0{,}015\;(\text{mid}),\; 0\;(\text{large})\}$, bằng chứng dòng tiền bẩn on-chain nạp vào sàn trong $30\text{ phút}$ trước đó $\beta_{\text{onchain}} = \min(0{,}08,\; 0{,}08 \cdot \max R_{\text{inflow}})$, bằng chứng tách rời liên sàn $\beta_{\text{cv}} = +0{,}05$, và ngữ cảnh tin tức GDELT $\beta_{\text{news}} = +0{,}04$ nếu không có tin (\texttt{NO\_NEWS}) hoặc $-0{,}06$ nếu có tin tức thật (\texttt{NEWS\_CONTEXT}).
+
+\paragraph{2. Luật Xả hàng (\texttt{DumpRule}):} Kích hoạt chỉ khi cặp $(e, s)$ đang có hồ sơ \texttt{PUMP\_SUSPECTED} mở trong vòng $\text{TTL} = 30\text{ phút}$ và thỏa ít nhất một trong hai điều kiện: (a) nến hiện tại rơi sâu $\Delta P\% < -20{,}0\%$; hoặc (b) mức sụt giảm từ đỉnh giá cao nhất của hồ sơ $\mathrm{DD} = \frac{P_{\text{peak}} - P_{\text{close}}}{P_{\text{peak}}} \times 100\% > 30{,}0\%$ kèm $\Delta P\% < 0$. Điểm rủi ro được tính theo $S_{\text{dump}} = \mathrm{clip}_{[0,1]}\bigl(0{,}62 + 0{,}34\max(m_{\text{drop}}, m_{\text{dd}})\bigr)$.
+
+\paragraph{3. Luật Giao dịch Tự khớp (\texttt{WashTradingRule}):} Cảnh báo \texttt{WASH\_TRADING\_SUSPECTED} phát ra khi $N_{\text{trades}} \ge 10$ và đồng thời thỏa: $z_V > 5{,}0$, $|\Delta P\%| < 0{,}5\%$, $H_{\text{qty}} < 1{,}5\text{ bit}$, và $\mathrm{CV}_{\Delta t} < 0{,}5$, với điểm rủi ro:
+\begin{equation}
+S_{\text{wash}} = \mathrm{clip}_{[0,1]}\!\Bigl(0{,}55 + 0{,}32\bigl(0{,}40\,m_V + 0{,}35\,m_H + 0{,}25\,m_{\text{cv}}\bigr) + 0{,}08\,\mathbb{I}(A_{\text{bs}} \ge 0{,}70)\Bigr).
+\end{equation}
+
+\paragraph{4. Luật Tách rời Liên sàn (\texttt{CrossVenueRule}):} Trong PyFlink, luồng giao dịch được phân hoạch bằng khóa \texttt{key\_by(base)} để bảo đảm mọi sàn giao dịch của cùng một đồng tài sản gốc (ví dụ \texttt{PEPE} trên Binance và OKX) hội tụ về đúng một subtask ngay cả khi $\text{parallelism} > 1$. Với nhóm tối thiểu 2 sàn trong cùng cửa sổ, sàn $e$ bị gắn cờ \texttt{CROSS\_VENUE\_DIVERGENCE} nếu thỏa ít nhất một trong hai điều kiện: (a) lệch biến động giá $|\Delta P_e\% - \mathrm{median}_{e' \ne e}(\Delta P_{e'}\%)| > 10{,}0\text{ điểm \%}$; hoặc (b) sau tối thiểu 5 cửa sổ lịch sử, thị phần khối lượng $s_e = V_e / \sum_{e'} V_{e'}$ nhảy vọt so với mức quen thuộc EWMA $\bar{s}_e$ với $s_e - \bar{s}_e > 0{,}35$ và $s_e / \bar{s}_e \ge 2{,}0$, cho điểm $S_{\text{cv}} = \mathrm{clip}_{[0,1]}(0{,}56 + 0{,}36\max(m_{\text{price}}, m_{\text{share}}))$.
+
+\paragraph{5. Bộ phát hiện Spoofing (\texttt{SpoofingDetector}):} Trên luồng sổ lệnh \texttt{raw.depth.binance}, bộ theo dõi duy trì tập các ``tường lệnh'' có giá trị $V_{\text{wall}} = p \cdot q \ge \$50{,}000$. Nếu tường lệnh sụt giảm khối lượng tối thiểu $80\%$ ($1 - V_{\text{cur}}/V_{\text{peak}} \ge 0{,}80$) trong thời gian tồn tại ngắn $0 < \Delta t_{\text{life}} \le 10{,}000\text{ ms}$ trong khi khối lượng khớp thực tế nhỏ hơn $25\%$ đỉnh tường lệnh ($V_{\text{traded}} < 0{,}25\,V_{\text{peak}}$), hệ thống phát cảnh báo \texttt{SPOOFING\_SUSPECTED} với $S_{\text{spoof}} = \min(0{,}95,\; 0{,}62 + 0{,}25\min(1,\; V_{\text{peak}}/200{,}000))$.
+
+\paragraph{6. Gom nhóm Hồ sơ và Độ trễ Replay (\texttt{CaseManager}):} Các cảnh báo trên cùng $(e, s)$ trong phạm vi $\text{TTL} = 30\text{ phút}$ được hợp nhất dưới một mã hồ sơ chung $\text{case\_id} = \text{``\{exchange\}:\{symbol\}:\{YYYY-MM-DDTHH:MM\}''}$, liên tục cập nhật \texttt{peak\_price} và dùng hàm \texttt{has\_subwindow\_alert()} để ngăn cửa sổ $300\text{ s}$ phát cảnh báo trùng lặp với cửa sổ $60\text{ s}$ đã báo trước đó. Ở chế độ replay lịch sử, thời điểm phát hiện logic được xác định là $t_{\text{det}} = t_{\text{window\_end}} + \Delta_w$, giúp đo chính xác độ trễ thuật toán \texttt{event\_to\_alert\_ms} không bị sai lệch bởi năm chạy thử nghiệm. Mỗi cảnh báo được phân mức độ nghiêm trọng: \texttt{low} ($< 0{,}5$), \texttt{medium} ($[0{,}5, 0{,}8)$), và \texttt{high} ($\ge 0{,}8$).
+
+\subsection{Thuật toán Đồ thị Truy vết Dòng tiền và Cầu nối On-chain $\to$ Off-chain}
+\label{subsec:graph_taint}
+
+Trên dữ liệu chuyển khoản Ethereum 30 ngày (\texttt{lake.gold.wallet\_edges}), hệ thống xây dựng đồ thị có hướng có trọng số $G = (V, E, w)$, trong đó mỗi cạnh $(u, v) \in E$ mang tổng giá trị chuyển khoản $w(u, v) \ge \$1$. Gọi $V_{\text{seed}} \subset V$ là tập ví bị trừng phạt/lừa đảo có hiệu lực tại ngày $d$ với độ tin cậy $c_u \in (0, 1]$ (OFAC $=1{,}0$, Darklist $=0{,}6$), và $V_{\text{exch}} \subset V$ là tập ví nóng của các sàn giao dịch tập trung.
+
+Thuật toán lan truyền vết bẩn đa bước trong \texttt{batch/graph/taint.py} (Thuật toán~\ref{alg:taint}) đo tỷ trọng dòng tiền bẩn chảy vào từng ví đích qua tối đa $K_{\max} = 4$ bước nhảy với hệ số suy giảm theo hop $\lambda = 0{,}5$. Tại mỗi bước $u \to v$, phần đóng góp vết bẩn tỷ lệ thuận với tỷ trọng USD mà $v$ nhận từ $u$ trên tổng lượng tiền vào của $v$:
+\begin{equation}
+\mathrm{share}(u, v) = \frac{w(u, v)}{\sum_{x \to v} w(x, v)}, \qquad
+T_{\text{cand}}(v) = T(u) \cdot \mathrm{share}(u, v) \cdot \lambda.
+\end{equation}
+Điểm then chốt về mặt nghiệp vụ là \textbf{quy tắc dừng tại ví nóng của sàn} (\emph{Exchange Omnibus Stop-Node}): nếu $v \in V_{\text{exch}} \setminus V_{\text{seed}}$, thuật toán tuyệt đối không gán điểm bẩn và không truyền tiếp qua $v$, nhằm ngăn ngừa hiệu ứng ``vấy bẩn toàn mạng'' lên hàng triệu người dùng rút tiền hợp pháp từ ví tổng của sàn. Ngoài ra, quy tắc chọn đường đi (\emph{tie-breaking}) được chuẩn hóa tất định theo thứ tự $(T(v)\text{ cao nhất},\; \text{hops nhỏ nhất},\; \text{thứ tự từ điển})$.
+
+\begin{algorithm}[htbp]
+\caption{Lan truyền Vết bẩn Đa bước Có trọng số USD (\texttt{propagate\_taint})}
+\label{alg:taint}
+\begin{algorithmic}[1]
+\Require Đồ thị $G=(V, E, w)$, tập hạt giống $V_{\text{seed}}$ với độ tin cậy $\{c_u\}$, tập ví sàn $V_{\text{exch}}$, số bước tối đa $K_{\max}=4$, hệ số suy giảm $\lambda=0{,}5$.
+\Ensure Trạng thái tốt nhất $(T(v), \text{hops}(v), \text{nearest\_bad}(v), \text{path}(v))$ cho mọi $v \in V$.
+\State Tính tổng dòng tiền vào $W_{\text{in}}(v) \gets \sum_{(x,v) \in E} w(x, v)$ cho mọi $v \in V$.
+\State Khởi tạo $T(v) \gets 0$, $\text{hops}(v) \gets \infty$, $\text{path}(v) \gets []$ với mọi $v \in V$; tập biên $F \gets \emptyset$.
+\ForAll{$u \in V_{\text{seed}}$ với $c_u > 0$}
+    \State $T(u) \gets c_u$;\; $\text{hops}(u) \gets 0$;\; $\text{nearest\_bad}(u) \gets u$;\; $\text{path}(u) \gets [u]$;\; $F \gets F \cup \{u\}$
+\EndFor
+\For{$k = 1$ \textbf{to} $K_{\max}$}
+    \If{$F = \emptyset$} \textbf{break} \EndIf
+    \State $F_{\text{next}} \gets \emptyset$
+    \ForAll{$u \in F$}
+        \If{$u \in V_{\text{exch}} \setminus V_{\text{seed}}$} \textbf{continue} \EndIf
+        \ForAll{cạnh đi ra $(u, v) \in E$}
+            \If{$v \in \text{path}(u)$ \textbf{or} $v \in V_{\text{exch}} \setminus V_{\text{seed}}$ \textbf{or} $W_{\text{in}}(v) \le 0$} \textbf{continue} \EndIf
+            \State $T_{\text{cand}} \gets T(u) \cdot \dfrac{w(u, v)}{W_{\text{in}}(v)} \cdot \lambda$;\quad $h_{\text{cand}} \gets \text{hops}(u) + 1$;\quad $P_{\text{cand}} \gets \text{path}(u) \mathbin{\Vert} [v]$
+            \If{\Call{IsBetterCandidate}{$T_{\text{cand}}, h_{\text{cand}}, \text{nearest\_bad}(u), P_{\text{cand}}, v$}}
+                \State Cập nhật $(T(v), \text{hops}(v), \text{nearest\_bad}(v), \text{path}(v)) \gets (T_{\text{cand}}, h_{\text{cand}}, \text{nearest\_bad}(u), P_{\text{cand}})$
+                \State $F_{\text{next}} \gets F_{\text{next}} \cup \{v\}$
+            \EndIf
+        \EndFor
+    \EndFor
+    \State $F \gets F_{\text{next}}$
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+Song song với vết bẩn $T(v)$, hệ thống tính điểm PageRank $\mathrm{PR}(v)$ ($d = 0{,}85$, tối đa 20 vòng lặp, có phân phối lại phần dư của các đỉnh cụt)~\citep{page1999pagerank}, bậc vào/ra ($\mathrm{fan\_in}, \mathrm{fan\_out}$), tuổi ví (\texttt{wallet\_age\_hours}) và tốc độ luân chuyển dòng tiền (\texttt{forwarding\_velocity}):
+\begin{equation}
+\mathrm{fwd\_vel}(v) = \frac{\min(V_{\text{in}}(v), V_{\text{out}}(v))}{\max(0{,}05,\; \Delta t_{\text{span}}(v))} \cdot \frac{\min(V_{\text{in}}(v), V_{\text{out}}(v))}{\max(V_{\text{in}}(v), 1{,}0)}.
+\end{equation}
+Điểm rủi ro ví tổng hợp $R(v) \in [0, 1]$ kết hợp vết bẩn gốc với tín hiệu nút trung chuyển (\emph{hub signal}) $h(v)$ và PageRank chuẩn hóa:
+\begin{equation}
+h(v) = \min\!\left(1,\; \frac{\ln(1 + \min(\mathrm{fan\_in}(v), \mathrm{fan\_out}(v)))}{\ln(21)}\right), \qquad
+R(v) =
+\begin{cases}
+c_v, & v \in V_{\text{seed}}, \\
+0, & v \in V_{\text{exch}} \setminus V_{\text{seed}} \text{ hoặc } T(v) = 0, \\
+\min\!\Bigl(0{,}99,\; T(v)\bigl(1 + 0{,}12\,h(v) + 0{,}03\,\frac{\mathrm{PR}(v)}{\mathrm{PR}_{\max}}\bigr)\Bigr), & \text{ngược lại}.
+\end{cases}
+\end{equation}
+Kết quả được đồng bộ sang Redis \texttt{wallet\_risk:\{address\}} kèm đồ thị con 2-hop \texttt{wallet\_neighbors:\{address\}} (trích xuất bằng BFS ưu tiên cạnh USD lớn nhất, tối đa 30--40 nút) phục vụ Output O3 và O4.
+
+\paragraph{Cầu nối Thời gian thực On-chain $\to$ Off-chain (\texttt{EthInflowTracker}):} Để hiện thực hóa cơ chế liên kết chéo hai miền (Hình~\ref{fig:onchain_bridge}), dịch vụ \texttt{streaming/eth\_inflow\_tracker.py} tiêu thụ liên tục từ \texttt{canonical.eth.transfers}. Khi phát hiện giao dịch có $\text{to\_address} \in V_{\text{exch}}$ với giá trị $\ge \$100$ từ một ví nguồn có $R(\text{from}) \ge 0{,}3$ (tra cứu \texttt{wallet\_risk:*}), dịch vụ ghi ngay vào Redis Sorted Set \texttt{inflow:risky:\{exchange\}} với $\text{score} = t_{\text{block\_ms}}$ (thời gian lưu giữ $2\text{ giờ}$). Nếu node Ethereum phát lại log kèm cờ \texttt{removed = true} do \emph{chain reorg}, dịch vụ thực hiện \texttt{ZREM} thu hồi đúng bản ghi khớp \texttt{tx\_hash}. Phía dưới, mỗi khi \texttt{PumpRule} phát hiện ứng viên bơm giá trên sàn $e$, hệ thống truy vấn \texttt{ZRANGEBYSCORE} trong $30\text{ phút}$ gần nhất; nếu có khoản nạp với $R \ge 0{,}5$, bằng chứng \texttt{FUNDING\_FROM\_RISKY\_WALLETS} được đính kèm và cộng tối đa $+0{,}08$ điểm rủi ro.
+
+\begin{figure}[htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    node distance=0.65cm and 0.85cm,
+    blk/.style={draw=cgBlue, rounded corners=3pt, fill=blue!5, minimum height=0.82cm, align=center, font=\scriptsize, thick, inner sep=4pt},
+    redblk/.style={blk, draw=cgAmber, fill=orange!10},
+    tealblk/.style={blk, draw=cgTeal, fill=teal!8},
+    arr/.style={-{Stealth[length=2mm]}, thick, draw=cgSlate},
+    darr/.style={-{Stealth[length=2mm]}, thick, dashed, draw=cgRed}
+]
+\node[blk] (gold) {\textbf{Batch Taint Graph}\\(\texttt{gold\_wallet\_risk.py})};
+\node[redblk, right=0.8cm of gold] (wrisk) {Redis Hash\\\texttt{wallet\_risk:\{addr\}}};
+\node[blk, below=0.75cm of gold] (ethcan) {Kafka \texttt{canonical.eth.transfers}\\(kèm cờ \texttt{removed} khi reorg)};
+\node[tealblk, right=0.8cm of ethcan] (tracker) {\textbf{\texttt{EthInflowTracker}}\\Lọc $\text{to}\in V_{\text{exch}}$, $\text{USD}\ge 100$,\\$R(\text{from})\ge 0{,}3$; thu hồi khi reorg};
+\node[redblk, right=0.85cm of tracker] (zset) {Redis ZSET\\\texttt{inflow:risky:\{ex\}}\\($\text{score}=t_{\text{ms}}$, TTL 2 h)};
+
+\node[tealblk, below=0.85cm of zset] (det) {\textbf{\texttt{DetectorEngine} + \texttt{PumpRule}}\\Truy vấn 30 phút \texttt{ZRANGEBYSCORE}\\$\to$ \texttt{FUNDING\_FROM\_RISKY\_WALLETS} ($+0{,}08$)};
+\node[blk, left=0.85cm of det] (mlmod) {\textbf{\texttt{ModelScorer} (MLflow)}\\Hot-reload \texttt{model:pump:current}\\$R_{\text{final}} = \max(R_{\text{rule}}, p_{\text{ML}})$};
+\node[redblk, left=0.85cm of mlmod] (xai) {\textbf{XAI \& \texttt{CaseManager}}\\TreeSHAP / $\text{gain}\times z\text{-dev}$\\$\to$ Kafka \texttt{alerts}};
+
+\draw[arr] (gold) -- (wrisk);
+\draw[arr] (ethcan) -- (tracker);
+\draw[darr] (wrisk) -- (tracker);
+\draw[arr] (tracker) -- (zset);
+\draw[darr] (zset) -- (det);
+\draw[arr] (det) -- (mlmod);
+\draw[arr] (mlmod) -- (xai);
+\end{tikzpicture}
+}
+\caption{Cầu nối thời gian thực On-chain $\to$ Off-chain (\texttt{EthInflowTracker}) và chu trình chấm điểm lai.}
+\label{fig:onchain_bridge}
+\end{figure}
+
+\subsection{Học máy Lai, Chống Rò rỉ Dữ liệu và AI Giải thích được}
+\label{subsec:ml_xai}
+
+Để khắc phục tính cứng nhắc của ngưỡng luật tĩnh và tận dụng dữ liệu lịch sử đã gắn nhãn, CryptoGuard huấn luyện song song hai mô hình học máy trên vector 6 đặc trưng thống nhất $\mathbf{x} = [z_V,\; \Delta P\%,\; r_{\text{buy}},\; N_{\text{trades}},\; V_{\text{USD}},\; H_{\text{qty}}]^\top \in \mathbb{R}^6$. Toàn bộ tập dữ liệu được chia nghiêm ngặt theo thứ tự thời gian (\texttt{time\_based\_split} với tỷ lệ $70\%\text{ Train} / 15\%\text{ Validation} / 15\%\text{ Test}$) sao cho $\max t_{\text{train}} \le \min t_{\text{val}}$ và $\max t_{\text{val}} \le \min t_{\text{test}}$, loại bỏ hoàn toàn rò rỉ tương lai.
+
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{Isolation Forest (Không giám sát)~\citep{liu2008isolation}:} Được huấn luyện chỉ trên các cửa sổ bình thường (\texttt{label == 0}) trong tập Train ($n_{\text{trees}}=150$, $\text{contamination}=0{,}06$) nhằm phát hiện các biến thể thao túng chưa từng xuất hiện trong tập nhãn quá khứ. Điểm dị biệt thô $-s_{\text{df}}(\mathbf{x})$ được hiệu chuẩn qua hàm sigmoid để ánh xạ mượt về xác suất $[0, 1]$ thông qua lớp bọc \texttt{PumpProbabilityPyfunc}:
+    \begin{equation}
+    p_{\text{IF}}(\mathbf{x}) = \frac{1}{1 + \exp\!\left(-\mathrm{clip}_{[-30,30]}\!\left(\dfrac{-s_{\text{df}}(\mathbf{x}) - \theta_{\text{off}}}{\theta_{\text{scale}}}\right)\right)},
+    \end{equation}
+    với $\theta_{\text{off}} = Q_{1-c}(-s_{\text{df}}(\mathbf{X}_{\text{train}}))$ và $\theta_{\text{scale}} = \max(\mathrm{std}(-s_{\text{df}}(\mathbf{X}_{\text{train}})),\; 0{,}05)$.
+    \item \textbf{XGBoost (Có giám sát)~\citep{chen2016xgboost}:} Sử dụng \texttt{XGBClassifier} ($120$ cây, độ sâu tối đa $4$, $\eta=0{,}08$, $\text{subsample}=0{,}85$, $\text{colsample\_bytree}=0{,}9$) kết hợp trọng số cân bằng lớp động $\text{scale\_pos\_weight} = N_{\text{neg}} / N_{\text{pos}}$ để xử lý bài toán mất cân bằng lớp nghiêm trọng ($\sim 5\text{--}6\%$ mẫu dương). Ngưỡng phân loại tối ưu được chọn trên tập Validation theo tiêu chí cực đại hóa điểm $F_1$ với ràng buộc độ chính xác tối thiểu.
+\end{enumerate}
+
+\paragraph{Cơ chế hợp nhất Lai và Nạp nóng (\texttt{ModelScorer}):} Thuật toán~\ref{alg:hybrid_detect} mô tả toàn bộ chu trình xử lý mỗi cửa sổ đóng trong \texttt{DetectorEngine}. Khi một mô hình đạt tiêu chuẩn được đăng ký lên MLflow Model Registry và quảng bá qua khóa Redis \texttt{model:pump:current}, bộ chấm điểm \texttt{ModelScorer} tự động kiểm tra mỗi $60\text{ s}$ và nạp nóng phiên bản mới. Nếu cả luật và mô hình cùng kích hoạt, điểm rủi ro cuối cùng là $R_{\text{final}} = \max(R_{\text{rule}}, p_{\text{ML}})$; nếu luật không bắn nhưng $p_{\text{ML}} > \tau_{\text{standalone}}$ ($0{,}90$), mô hình có quyền phát cảnh báo \texttt{PUMP\_SUSPECTED} độc lập (\texttt{ml-1.0}).
+
+\paragraph{AI Giải thích được (Explainable AI --- \texttt{ml/explain.py}):} Nhằm bảo đảm mọi cảnh báo ML đều có lý do minh bạch cho điều tra viên, hệ thống ưu tiên tính giá trị đóng góp \textbf{TreeSHAP}~\citep{lundberg2017unified} $|\phi_j^{\text{SHAP}}(\mathbf{x})|$ cho từng đặc trưng $j \in \{1,\dots,6\}$; trong môi trường gọn nhẹ không cài đặt \texttt{shap}, hệ thống tự động chuyển sang công thức heuristic trọng số độ lợi thông tin nhân độ lệch chuẩn hóa trên tập bình thường của Train:
+\begin{equation}
+\phi_j^{\text{heur}}(\mathbf{x}) = (g_j + 0{,}05) \cdot \frac{|x_j - \mu_j^{\text{norm}}|}{\max(\sigma_j^{\text{norm}},\; 10^{-6})},
+\end{equation}
+với $g_j$ là độ quan trọng \texttt{gain} chuẩn hóa của đặc trưng $j$. Top-$k$ đặc trưng có đóng góp lớn nhất được chuyển thành cấu trúc \texttt{Reason} tiếng Việt gắn trực tiếp vào bản tin cảnh báo.
+
+\begin{algorithm}[htbp]
+\caption{Chu trình Phát hiện Bất thường Lai khi Đóng Cửa sổ (\texttt{DetectorEngine})}
+\label{alg:hybrid_detect}
+\begin{algorithmic}[1]
+\Require Giao dịch \texttt{CanonicalTrade} $tr$, nhà cung cấp baseline, tập luật, \texttt{EthInflowTracker} ZSET, GDELT Redis, \texttt{ModelScorer}, \texttt{CaseManager}.
+\Ensure Danh sách bản ghi đầu ra thuộc \{\texttt{features}, \texttt{alert}, \texttt{late}\}.
+\State $(W_{\text{closed}}, \text{is\_late}) \gets \text{WindowAggregator}.\text{add\_trade}(tr)$
+\If{$\text{is\_late}$} \textbf{xuất} $(\texttt{"late"}, tr)$ \EndIf
+\ForAll{cửa sổ $wf \in W_{\text{closed}}$}
+    \State Tra baseline $(\mu, \sigma)$ từ Redis / Welford-EWMA; tính $z_V$; cập nhật \texttt{observe}$(wf)$;\; \textbf{xuất} $(\texttt{"features"}, wf)$
+    \If{\textbf{chưa} có cảnh báo con \texttt{PUMP\_SUSPECTED} trong $[wf.\text{start}, wf.\text{end}]$}
+        \State $\text{tier} \gets \text{SymbolMap}.\text{tier\_of}(wf.\text{base})$;\quad $cv_{\text{bonus}} \gets \text{CrossVenueRule}.\text{check\_bonus}(wf)$
+        \If{$\text{PumpRule}.\text{is\_candidate}(wf, \text{tier})$}
+            \State Truy vấn \texttt{inflow:risky:\{ex\}} trong 30 phút và \texttt{news:recent:\{base\}} trong 6 giờ
+        \EndIf
+        \State $a_{\text{rule}} \gets \text{PumpRule}.\text{evaluate}(wf, \text{tier}, \text{inflows}, cv_{\text{bonus}}, \text{has\_news})$
+        \State $(p_{\text{ML}}, ver) \gets \text{ModelScorer}.\text{score}(wf)$
+        \If{$a_{\text{rule}} \neq \text{None}$ \textbf{and} $p_{\text{ML}} \neq \text{None}$}
+            \State $a_{\text{rule}}.\text{risk\_score} \gets \max(a_{\text{rule}}.\text{risk\_score}, p_{\text{ML}})$;\; gắn \texttt{MODEL\_SCORE} + \texttt{explain}$(wf)$
+        \ElsIf{$a_{\text{rule}} = \text{None}$ \textbf{and} $p_{\text{ML}} > 0{,}90$}
+            \State Tạo cảnh báo độc lập $a_{\text{ML}}$ kèm top-$k$ lý do từ \texttt{explain}$(wf)$
+        \EndIf
+        \If{có cảnh báo pump} gán \texttt{case\_id} qua \texttt{CaseManager} và \textbf{xuất} $(\texttt{"alert"}, a)$ \EndIf
+    \EndIf
+    \State Kiểm tra tuần tự \texttt{DumpRule} (nếu có case pump mở $\le 30\text{ phút}$), \texttt{WashTradingRule}, và \texttt{CrossVenueRule}
+\EndFor
+\end{algorithmic}
+\end{algorithm}

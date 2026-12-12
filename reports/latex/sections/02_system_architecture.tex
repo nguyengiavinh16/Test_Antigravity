@@ -1,0 +1,92 @@
+% =============================================================================
+% Chương 2: Kiến trúc Hệ thống Tổng thể (System Architecture)
+% =============================================================================
+\section{Kiến trúc Hệ thống Tổng thể}
+\label{sec:architecture}
+
+CryptoGuard được thiết kế theo mô hình kiến trúc \textbf{Lambda / Lakehouse kết hợp Vòng phản hồi Thời gian thực} (\emph{Real-time Feedback Loop})~\citep{armbrust2021lakehouse,carbone2015apache,zaharia2016apache}. Khác với kiến trúc Lambda cổ điển vốn gặp khó khăn khi đồng bộ mã nguồn giữa hai nhánh Speed và Batch, CryptoGuard tách phần lõi logic chuyển đổi và phát hiện thành các module thuần Python dùng chung hợp đồng dữ liệu (\texttt{docs/data\_contracts.md}), trong khi lưu trữ lịch sử tập trung trên một Lakehouse mở chuẩn Apache Iceberg. Hình~\ref{fig:architecture} minh họa luồng dữ liệu đầu-cuối qua năm tầng chức năng chính của hệ thống.
+
+\begin{figure}[htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    node distance=0.85cm and 0.9cm,
+    box/.style={draw=cgSlate, rounded corners=3pt, fill=white, minimum height=0.85cm, align=center, font=\footnotesize, inner sep=4pt, thick},
+    src/.style={box, fill=blue!5, draw=cgBlue},
+    kafka/.style={box, fill=orange!10, draw=cgAmber},
+    speed/.style={box, fill=teal!8, draw=cgTeal},
+    batch/.style={box, fill=blue!8, draw=cgBlue!80!black},
+    store/.style={box, fill=green!8, draw=teal!70!black},
+    serve/.style={box, fill=gray!10, draw=cgSlate},
+    arr/.style={-{Stealth[length=2.2mm]}, thick, draw=cgSlate},
+    fback/.style={-{Stealth[length=2.2mm]}, thick, dashed, draw=cgRed}
+]
+% Layer 1: Sources
+\node[src] (cex) {\textbf{Nhóm A1--A2: CEX WS}\\Binance, Coinbase, Kraken, OKX\\(\texttt{@trade}, \texttt{@depth20})};
+\node[src, right=0.7cm of cex] (eth) {\textbf{Nhóm A3: Ethereum RPC}\\WSS \texttt{eth\_subscribe}\\(USDT/USDC ERC-20)};
+\node[src, right=0.9cm of eth] (batchsrc) {\textbf{Nhóm B, C, D, E}\\Binance Vision, AWS ETH,\\OFAC, Darklist, D4, GDELT};
+
+% Layer 2: Ingestion & Kafka
+\node[kafka, below=0.9cm of {$(cex)!0.5!(eth)$}] (kafkaraw) {\textbf{Kafka Raw Topics} (\texttt{raw.trades.*}, \texttt{raw.depth.binance}, \texttt{raw.eth.transfers})};
+
+% Layer 3: Speed Processing
+\node[speed, below left=0.95cm and -0.4cm of kafkaraw] (norm) {\textbf{Normalizer}\\(PyFlink / Local)\\Adapter, Dedup, Gap, DLQ};
+\node[kafka, below=0.75cm of norm] (kafkacan) {\textbf{Kafka Canonical Topics}\\(\texttt{canonical.trades}, \texttt{canonical.eth.transfers})};
+\node[speed, below=0.75cm of kafkacan] (detect) {\textbf{Real-time Detector}\\(PyFlink / Local)\\Windows, Rules, Spoofing, Hybrid ML};
+\node[speed, right=0.7cm of detect] (tracker) {\textbf{EthInflowTracker}\\Lọc ví sàn \& reorg\\ $\to$ \texttt{inflow:risky:*}};
+
+% Layer 4: Batch / Lakehouse
+\node[batch, below=0.9cm of batchsrc] (bronze) {\textbf{MinIO Bronze (S3)}\\Airflow DAGs + Kafka S3 Sink\\(\texttt{s3://bronze/})};
+\node[batch, below=0.75cm of bronze] (spark) {\textbf{Apache Spark + Iceberg}\\Catalog \texttt{lake} (Postgres JDBC)\\\texttt{ref} $\to$ \texttt{silver} $\to$ \texttt{gold} \& Taint Graph};
+\node[batch, below=0.75cm of spark] (ml) {\textbf{ML \& Evaluation}\\Isolation Forest, XGBoost,\\SHAP/XAI, MLflow Registry};
+
+% Feedback Store: Redis
+\node[store, left=0.8cm of spark, text width=3.5cm] (redis) {\textbf{Redis Hot State}\\
+\scriptsize \texttt{baseline:*}\\
+\texttt{wallet\_risk:*}\\
+\texttt{wallet\_neighbors:*}\\
+\texttt{inflow:risky:*}\\
+\texttt{news:recent:*}\\
+\texttt{model:pump:current}};
+
+% Layer 5: Serving & Observability
+\node[kafka, below=0.75cm of detect] (kout) {\textbf{Kafka Outputs}: \texttt{alerts}, \texttt{features.symbol\_1m}, \texttt{dlq.*}, \texttt{late.trades}};
+\node[serve, below=0.75cm of kout, text width=11.5cm] (serving) {\textbf{Serving \& Observability}: MongoDB (\texttt{alerts}, \texttt{cases}, \texttt{dq\_reports}) $\to$ FastAPI REST + WebSocket $\to$ Dashboard Web (O1--O7) \;|\; Trino SQL \;|\; Prometheus :9100 + Grafana (O7, O8)};
+
+% Edges
+\draw[arr] (cex) -- (kafkaraw);
+\draw[arr] (eth) -- (kafkaraw);
+\draw[arr] (kafkaraw) -- (norm);
+\draw[arr] (kafkaraw.east) -| node[pos=0.25, above, font=\scriptsize]{S3 Sink} (bronze.west);
+\draw[arr] (batchsrc) -- (bronze);
+\draw[arr] (norm) -- (kafkacan);
+\draw[arr] (kafkacan) -- (detect);
+\draw[arr] (kafkacan.east) -| (tracker.north);
+\draw[arr] (detect) -- (kout);
+\draw[arr] (kout) -- (serving);
+
+\draw[arr] (bronze) -- (spark);
+\draw[arr] (spark) -- (ml);
+
+% Feedback loops via Redis
+\draw[fback] (spark.west) -- node[above, font=\scriptsize]{Baseline \& Risk} (redis.east);
+\draw[fback] (ml.west) -| node[pos=0.3, below, font=\scriptsize]{Model URI} (redis.south);
+\draw[fback] (bronze.west) -- ++(-0.35,0) |- node[pos=0.75, above, font=\scriptsize]{GDELT 15m} (redis.north east);
+\draw[fback] (tracker.north east) |- (redis.south west);
+\draw[fback] (redis.west) -| node[pos=0.2, above, font=\scriptsize]{Tra cứu $<1\text{ ms}$} (detect.east);
+\draw[arr] (spark.south east) -- ++(0.35,0) |- (serving.east);
+\end{tikzpicture}
+}
+\caption{Kiến trúc tổng thể Lambda/Lakehouse kết hợp vòng phản hồi thời gian thực của CryptoGuard.}
+\label{fig:architecture}
+\end{figure}
+
+Kiến trúc trong Hình~\ref{fig:architecture} được vận hành trên các thành phần hạ tầng cốt lõi sau:
+
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{Tầng Thu thập và Truyền tải Sự kiện (\emph{Ingestion \& Messaging}):} Sáu bộ thu thập không đồng bộ (\texttt{binance}, \texttt{binance\_depth}, \texttt{coinbase}, \texttt{kraken}, \texttt{okx}, \texttt{eth}) kết nối WebSocket liên tục, bọc bản tin gốc vào phong bì bất biến \texttt{RawEnvelope} và đẩy vào Apache Kafka~\citep{kreps2011kafka} gồm 13 chủ đề (\emph{topics}) được phân vùng theo mã giao dịch hoặc địa chỉ hợp đồng. Công cụ phát lại (\texttt{replay\_binance\_vision.py}) và bộ sinh kịch bản bơm giá tổng hợp (\texttt{synthetic\_pump.py}) cho phép mô phỏng dữ liệu lịch sử với hệ số tua nhanh \texttt{--speed} phục vụ kiểm thử tải và đánh giá hồi cứu.
+    \item \textbf{Tầng Xử lý Luồng (\emph{Speed Layer}):} Gồm hai tác vụ chính chạy song song dưới hai chế độ thực thi --- tiến trình Python cục bộ (\texttt{local\_runner.py}) dùng để phát triển nhẹ và cụm \textbf{Apache Flink 1.20} (\texttt{flink\_job.py}) chạy phân tán trên Kubernetes. Bộ chuẩn hóa chuyển đổi bản ghi thô sang lược đồ \texttt{CanonicalTrade} v2 và \texttt{canonical.eth.transfers}, khử trùng lặp dựa trên trạng thái RocksDB có thời hạn sống (TTL) và tách bản ghi lỗi sang hàng đợi thư chết (\emph{Dead Letter Queue} --- DLQ). Bộ phát hiện gom cửa sổ theo thời gian sự kiện, tính đặc trưng vi cấu trúc, chấm điểm theo luật và mô hình học máy, đồng thời \texttt{EthInflowTracker} theo dõi dòng tiền nạp sàn để cập nhật tức thời Redis.
+    \item \textbf{Tầng Xử lý Lô và Lakehouse (\emph{Batch \& Lakehouse Layer}):} Dữ liệu thô từ Kafka Connect S3 Sink và các nguồn lịch sử được lưu bất biến tại MinIO (\texttt{s3://bronze/}). Chuỗi job Apache Spark chuyển đổi dữ liệu qua kiến trúc Medallion (\texttt{ref} $\to$ \texttt{silver} $\to$ \texttt{gold}) trên định dạng bảng \textbf{Apache Iceberg} (catalog JDBC trên PostgreSQL, kho dữ liệu \texttt{s3://warehouse/}), cho phép ghi đè phân vùng lũy đẳng (\emph{idempotent partition overwrite}), du hành thời gian (\emph{time-travel}) và truy vấn SQL phân tán qua Trino. Toàn bộ lịch trình phụ thuộc được điều phối bởi ba DAG của Apache Airflow.
+    \item \textbf{Vòng phản hồi Thời gian thực và MLOps:} Tri thức tổng hợp từ lớp Batch được đồng bộ hóa hai chiều về lớp Speed qua \textbf{Redis}: ngưỡng nền 7 ngày (\texttt{baseline:*}), điểm rủi ro và đồ thị lân cận ví (\texttt{wallet\_risk:*}, \texttt{wallet\_neighbors:*}), tin tức GDELT 15 phút (\texttt{news:recent:*}) và phiên bản mô hình tốt nhất (\texttt{model:pump:current}) do MLflow Model Registry quản lý. Bộ chấm điểm \texttt{ModelScorer} trên luồng tự động kiểm tra và nạp nóng mô hình mới mỗi $60\text{ s}$ mà không cần khởi động lại cụm Flink.
+    \item \textbf{Tầng Phục vụ, Triển khai và Giám sát (\emph{Serving, K8s \& Observability}):} MongoDB lưu trữ cảnh báo, hồ sơ vụ việc và báo cáo chất lượng dữ liệu; FastAPI cung cấp 14 API REST và kênh WebSocket \texttt{/ws/alerts} cho giao diện Dashboard web (\texttt{/ui}) đáp ứng các đầu ra O1--O7. Toàn bộ hệ thống được đóng gói qua Docker Compose (với các profile độc lập \texttt{apps}, \texttt{flink}, \texttt{spark}, \texttt{airflow}, \texttt{trino}, \texttt{monitoring}) và các manifest Kubernetes k3s (\texttt{infra/k8s/}) tích hợp Strimzi KRaft, Longhorn, MetalLB, Flink/Spark Operator, Prometheus (:9100), Loki và Grafana cho đầu ra O8, kèm kịch bản kiểm thử hỗn loạn (\emph{chaos scripts} tắt nóng collector, TaskManager Flink và broker Kafka).
+\end{itemize}

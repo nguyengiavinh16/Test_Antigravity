@@ -1,0 +1,121 @@
+% =============================================================================
+% Chương 5: Thực nghiệm, Đánh giá và Thảo luận
+% =============================================================================
+\section{Thực nghiệm, Đánh giá và Thảo luận}
+\label{sec:experiments}
+
+Chương này trình bày kết quả kiểm chứng phần mềm tự động, đánh giá định lượng hiệu năng phát hiện bơm giá (Output O6), kiểm chứng thuật toán đồ thị truy vết dòng tiền trên bài toán AML (Output O3), ánh xạ các đầu ra vận hành (O1--O8) và phân tích thẳng thắn các giới hạn hiện tại của nghiên cứu.
+
+\subsection{Thiết lập Thực nghiệm và Kiểm thử Phần mềm}
+\label{subsec:exp_setup}
+
+Toàn bộ phần lõi logic thuần (\emph{pure logic}) của hệ thống được tách rời khỏi hạ tầng truyền tin để đảm bảo khả năng kiểm chứng tái lập trên môi trường ngoại tuyến trước khi triển khai lên cụm phân tán. Kết quả kiểm thử tự động được ghi nhận tại thời điểm hoàn thiện mã nguồn cho thấy:
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{Bộ kiểm thử đơn vị và tích hợp (\texttt{pytest}):} Toàn bộ \textbf{19/19} bài kiểm thử thuộc 4 phân hệ (\texttt{streaming/tests/}, \texttt{batch/tests/}, \texttt{ml/tests/}, \texttt{serving/tests/}) đạt thành công trong $3{,}02\text{ s}$ (0 lỗi), bao phủ các ca biên về chuẩn hóa đảo chiều \texttt{taker\_side}, khử trùng lặp TTL, phát hiện gap, quy tắc dừng ví sàn khi lan truyền taint, ghép hồ sơ 30 phút, và truy vấn API FastAPI.
+    \item \textbf{Kiểm định hợp đồng lược đồ Avro (\texttt{scripts/register\_schemas.py --dry-run}):} Cả hai lược đồ \texttt{canonical\_trade.v2.avsc} ($16$ trường) và \texttt{alert.v1.avsc} ($17$ trường) đều hợp lệ và khớp hoàn toàn với đặc tả trong \texttt{docs/data\_contracts.md}.
+\end{itemize}
+
+\subsection{Đánh giá Phát hiện Pump-and-Dump (Output O6)}
+\label{subsec:eval_o6}
+
+Khung đánh giá định lượng \texttt{ml/evaluation/evaluate\_alerts.py} (\texttt{--demo}) thực hiện so sánh bốn phương pháp phát hiện: \textbf{Rule-based (MVP)}, \textbf{Isolation Forest}, \textbf{XGBoost} và \textbf{Hybrid (Rule + XGBoost)}. Dữ liệu chuỗi thời gian tổng hợp tất định (\texttt{seed=42}, $3{,}000$ cửa sổ $1\text{ phút}$, tỷ lệ bơm giá $5\%$, kèm các đợt sóng tăng tự nhiên có khối lượng cao nhưng lực mua/bán cân bằng làm ca nhiễu khó) được tách nghiêm ngặt theo trục thời gian thành $2{,}100$ mẫu Train, $450$ mẫu Validation và $450$ mẫu Test (tương ứng $0{,}312$ ngày đối chứng với $29$ vụ pump thật). Mỗi cảnh báo được ghép khớp với nhãn gốc trong cửa sổ dung sai $[-120\text{ s},\; +900\text{ s}]$ quanh thời điểm công bố, và độ trễ phát hiện được đo bằng $t_{\text{det}} - t_{\text{announced}}$ với $t_{\text{det}} = t_{\text{window\_end}} + 5{,}3\text{ s}$ ($5{,}0\text{ s}$ watermark $+ 0{,}3\text{ s}$ xử lý).
+
+\begin{table}[htbp]
+\centering
+\caption{Kết quả đánh giá định lượng Output O6 trên tập Test tách theo thời gian ($450$ cửa sổ, $29$ vụ pump, từ \texttt{reports/evaluation\_report.json}).}
+\label{tab:o6_eval}
+\small
+\begin{tabularx}{\textwidth}{Y c c c c c c c c}
+\toprule
+\textbf{Bộ phát hiện (Detector)} & \textbf{Recall} & \textbf{Precision} & \textbf{F1} & \textbf{P@5} & \textbf{P@10} & \textbf{Delay Med (s)} & \textbf{Delay p95 (s)} & \textbf{FP/ngày} \\
+\midrule
+Rule-based (MVP) & 1,0000 & 1,0000 & 1,0000 & 1,0000 & 1,0000 & 65,3 & 65,3 & 0,00 \\
+Isolation Forest & 0,9655 & 1,0000 & 0,9825 & 1,0000 & 1,0000 & 65,3 & 65,3 & 0,00 \\
+XGBoost & 1,0000 & 1,0000 & 1,0000 & 1,0000 & 1,0000 & 65,3 & 65,3 & 0,00 \\
+\textbf{Hybrid (Rule + XGBoost)} & \textbf{1,0000} & \textbf{1,0000} & \textbf{1,0000} & \textbf{1,0000} & \textbf{1,0000} & \textbf{65,3} & \textbf{65,3} & \textbf{0,00} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Bảng~\ref{tab:o6_eval} cho thấy cả Rule-based, XGBoost (ngưỡng tối ưu $\tau = 0{,}95$, hệ số cân bằng lớp $\text{scale\_pos\_weight} = 17{,}261$) và mô hình lai Hybrid đều bắt trọn $29/29$ vụ pump với $0$ cảnh báo sai ($\text{F1} = 1{,}0000$), trong khi Isolation Forest không giám sát đạt $\text{Recall} = 0{,}9655$ ($28/29$ vụ, $\text{F1} = 0{,}9825$) dù hoàn toàn không sử dụng nhãn trong quá trình khớp dữ liệu bình thường. Độ trễ phát hiện trung vị và phân vị $p_{95}$ đều đạt $65{,}3\text{ s}$ (tức ngay sau khi cửa sổ $60\text{ s}$ đóng kèm độ trễ watermark $5\text{ s}$).
+
+\begin{table}[htbp]
+\centering
+\caption{Phân bố độ quan trọng đặc trưng (\texttt{gain} chuẩn hóa) của mô hình XGBoost (\texttt{ml/artifacts/xgboost/metadata.json}).}
+\label{tab:xgb_gains}
+\small
+\begin{tabularx}{0.88\textwidth}{L{3.5cm} r r Y}
+\toprule
+\textbf{Đặc trưng} & \textbf{Tỷ trọng Gain} & \textbf{Phần trăm} & \textbf{Ý nghĩa kinh tế -- vi cấu trúc} \\
+\midrule
+\texttt{taker\_buy\_ratio} & 0,6774 & 67,74\% & Áp đảo lực mua chủ động là dấu hiệu đặc trưng nhất phân biệt bơm giá với sóng tăng tự nhiên \\
+\texttt{price\_change\_pct} & 0,3053 & 30,53\% & Biên độ giá dựng đứng trong khung 1 phút \\
+\texttt{volume\_z} & 0,0151 & 1,51\% & Độ lệch chuẩn khối lượng so với mức nền \\
+\texttt{trade\_count} & 0,0019 & 0,19\% & Tần suất khớp lệnh tăng đột biến \\
+\texttt{volume\_usd} & 0,0003 & 0,03\% & Tổng giá trị giao dịch USD tuyệt đối \\
+\texttt{qty\_entropy} & 0,0001 & 0,01\% & Độ đa dạng kích thước lệnh \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Phân tích độ quan trọng đặc trưng của XGBoost (Bảng~\ref{tab:xgb_gains}) khẳng định tính hợp lý về mặt vi cấu trúc tài chính: hai đặc trưng \texttt{taker\_buy\_ratio} ($67{,}74\%$) và \texttt{price\_change\_pct} ($30{,}53\%$) chiếm hơn $98\%$ tổng độ lợi thông tin. Điều này lý giải vì sao XGBoost phân tách hiệu quả các đợt sóng tăng theo tin tức (khối lượng lớn nhưng tỷ lệ mua chủ động cân bằng quanh $0{,}45\text{--}0{,}63$) khỏi các đợt bơm giá có tổ chức ($r_{\text{buy}} \in [0{,}76, 0{,}97]$).
+
+\subsection{Kiểm chứng Đồ thị Dòng tiền AML (Output O3 --- Elliptic Benchmark)}
+\label{subsec:eval_elliptic}
+
+Để chứng minh khả năng phát hiện rửa tiền đa bước của Thuật toán~\ref{alg:taint}, mô-đun \texttt{batch/spark/jobs/elliptic\_validate.py} (\texttt{--demo}) xây dựng đồ thị AML mô phỏng gồm $180$ nút kiểm thử với $45$ nút rửa tiền mục tiêu (15 chuỗi bóc tách 3 bước $\text{bad\_seed} \to h_1 \to h_2 \to h_3 \to \text{exchange}$, kèm dòng tiền sạch gây nhiễu đổ vào $h_2$), $2$ nút sàn giao dịch (\texttt{ex\_binance}, \texttt{ex\_coinbase}) đóng vai trò điểm dừng, và $120$ ví giao dịch thông thường. Thuật toán Taint đa bước + PageRank được đối chiếu trực tiếp với đường cơ sở (\emph{baseline}) chỉ xét hàng xóm cách 1 bước (\emph{1-hop neighbor}).
+
+\begin{table}[htbp]
+\centering
+\caption{So sánh hiệu năng truy vết dòng tiền rửa tiền trên đồ thị AML (\texttt{reports/elliptic\_validation.json}).}
+\label{tab:elliptic_eval}
+\small
+\begin{tabularx}{0.88\textwidth}{Y c c c c}
+\toprule
+\textbf{Phương pháp} & \textbf{ROC-AUC} & \textbf{PR-AUC} & \textbf{Precision@10} & \textbf{Precision@25} \\
+\midrule
+Baseline 1-hop Neighbor & 0,6667 & 0,5000 & 1,0000 & 0,6000 \\
+\textbf{Taint Multi-hop + PageRank (CryptoGuard)} & \textbf{1,0000} & \textbf{1,0000} & \textbf{1,0000} & \textbf{1,0000} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Như thể hiện ở Bảng~\ref{tab:elliptic_eval}, phương pháp 1-hop chỉ nhận diện được $15$ nút $h_1$ trực tiếp kề với hạt giống và bỏ sót toàn bộ $30$ nút trung gian tại bước nhảy thứ 2 và thứ 3 (tương ứng $2/3$ tổng số nút bẩn), khiến $\text{ROC-AUC}$ dừng ở $0{,}6667$, $\text{PR-AUC} = 0{,}5000$ và $\text{Precision@25} = 0{,}6000$. Ngược lại, thuật toán lan truyền vết bẩn đa bước của CryptoGuard đạt tuyệt đối $1{,}0000$ trên cả bốn thước đo, đồng thời giữ điểm rủi ro của hai nút sàn mục tiêu bằng $0{,}0$ theo đúng quy tắc dừng ví sàn.
+
+\subsection{Tổng quan Các đầu ra Hệ thống (O1--O8) và Khả năng Quan sát}
+\label{subsec:outputs_observability}
+
+CryptoGuard hiện thực hóa đầy đủ 8 đầu ra kỳ vọng phục vụ cả điều tra viên nghiệp vụ lẫn kỹ sư vận hành hạ tầng (Bảng~\ref{tab:outputs_o1_o8}). Trên phương diện quan sát hệ thống (\emph{observability}), các dịch vụ phát metric chuẩn qua cổng HTTP \texttt{:9100/metrics} theo hợp đồng \texttt{infra/monitoring/METRICS.md}, trong đó hai Histogram độ trễ (\texttt{cg\_normalizer\_lag\_ms} và \texttt{cg\_detector\_event\_to\_alert\_ms}) được cấu hình tường minh theo thang mili-giây (từ $100\text{ ms}$ tới $60{,}000\text{ ms}$) để tính chính xác phân vị $p_{50}, p_{95}, p_{99}$ trên Grafana và kích hoạt cảnh báo khi SLA $p_{95} > 10\text{ s}$.
+
+\begin{table}[htbp]
+\centering
+\caption{Ánh xạ 8 đầu ra hệ thống (O1--O8) tới API phục vụ, lưu trữ và giám sát.}
+\label{tab:outputs_o1_o8}
+\small
+\begin{tabularx}{\textwidth}{L{1.2cm} L{3.1cm} L{4.2cm} Y}
+\toprule
+\textbf{Đầu ra} & \textbf{Chức năng} & \textbf{Giao diện / Endpoint chính} & \textbf{Nguồn dữ liệu \& Metric cốt lõi} \\
+\midrule
+\textbf{O1} & Feed cảnh báo thời gian thực & \texttt{GET /alerts}, \texttt{WS /ws/alerts}, Tab Live Alerts & Kafka \texttt{alerts} $\to$ MongoDB \texttt{alerts}; \texttt{cg\_detector\_alerts\_total} \\
+\textbf{O2} & Hồ sơ điều tra Case & \texttt{GET /cases/\{id\}}, \texttt{PATCH /cases/\{id\}} & MongoDB \texttt{cases}, bảng feature trước/sau, cập nhật trạng thái \\
+\textbf{O3} & Điểm rủi ro ví AML & \texttt{GET /wallets/\{address\}/risk} & \texttt{lake.gold.wallet\_risk} \& Redis \texttt{wallet\_risk:*}; Elliptic validation \\
+\textbf{O4} & Graph điều tra trực quan & \texttt{GET /wallets/\{address\}/subgraph}, Canvas UI & BFS 2-hop từ Redis \texttt{wallet\_neighbors:*} kèm tuổi ví \& tốc độ chuyển \\
+\textbf{O5} & Dashboard thị trường & \texttt{GET /market/overview}, \texttt{/market/cross-venue} & Heatmap \texttt{volume\_z}, top coin bất thường, so sánh liên sàn \\
+\textbf{O6} & Đánh giá mô hình & \texttt{GET /evaluation/report}, Tab Evaluation & \texttt{reports/evaluation\_report.json} (Recall, P@k, Delay, FP/ngày) \\
+\textbf{O7} & Báo cáo chất lượng dữ liệu & \texttt{GET /dq/reports}, Grafana O7 & \texttt{lake.gold.dq\_daily}, MongoDB \texttt{dq\_reports}, \texttt{cg\_normalizer\_dlq\_total} \\
+\textbf{O8} & Giám sát cụm hệ thống & Grafana System Dashboard & \texttt{cg\_collector\_*}, \texttt{cg\_detector\_event\_to\_alert\_ms}, chaos failover \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Thảo luận và Hạn chế (Threats to Validity)}
+\label{subsec:limitations}
+
+Mặc dù mã nguồn, pipeline xử lý dữ liệu và bộ kiểm thử ngoại tuyến của CryptoGuard đã hoàn thiện và cho kết quả định lượng cao, một đánh giá khoa học khách quan cần làm rõ bốn điểm hạn chế và nguy cơ ảnh hưởng đến tính hợp lệ khi chuyển sang vận hành thực tế:
+
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{Khoảng cách giữa dữ liệu mô phỏng và nhiễu thị trường thực:} Các giá trị tuyệt đối $1{,}0000$ trong Bảng~\ref{tab:o6_eval} và Bảng~\ref{tab:elliptic_eval} phản ánh đúng năng lực thuật toán trên tập tổng hợp \texttt{demo\_time\_split\_test} và \texttt{demo\_aml\_graph}, nơi biên giới phân tách giữa mẫu bơm giá/rửa tiền và nhiễu nền được mô hình hóa rõ ràng. Trên dữ liệu lịch sử nhiều tháng của \texttt{data.binance.vision}, Sapienza D4 và bộ Elliptic Bitcoin thực tế (chứa hàng trăm nghìn nút không nhãn và biến động vĩ mô phức tạp), các chỉ số Precision/Recall dự kiến sẽ suy giảm tự nhiên và đòi hỏi tinh chỉnh lại ngưỡng trên tập Validation thực tế.
+    \item \textbf{Kiểm chứng tải lớn và chịu lỗi trên cụm Kubernetes thực tế:} Các manifest k3s (\texttt{infra/k8s/}), kịch bản hỗn loạn (\texttt{kill\_collector.sh}, \texttt{kill\_flink\_taskmanager.sh}, \texttt{kill\_kafka\_broker.sh}) và công cụ replay tốc độ $\times 100$ đã được xây dựng hoàn chỉnh, nhưng chưa được thực thi đo đạc dài hạn trên cụm 3--4 máy ảo thực tế để thu thập biểu đồ p95/p99 thực địa cho O8.
+    \item \textbf{Phạm vi chuỗi khối và sàn phi tập trung (DEX):} Hiện tại cầu nối on-chain tập trung vào mạng chính Ethereum cho danh mục token ERC-20 xác thực trong \texttt{token\_registry.csv}; các hoạt động rửa tiền xuyên chuỗi (\emph{cross-chain bridges}), Layer-2 (Arbitrum, Base) hoặc thao túng thanh khoản trực tiếp trên các sàn phi tập trung (AMM như Uniswap) chưa nằm trong phạm vi thu thập.
+    \item \textbf{Danh sách ví sàn tĩnh:} Tệp \texttt{exchange\_wallets.csv} chứa các địa chỉ ví nóng công khai trọng yếu của 4 sàn, cần được cập nhật định kỳ hoặc bổ sung bằng thuật toán phân cụm ví nạp sàn (\emph{deposit-address clustering}) để tránh bỏ sót các ví gom tiền mới phát sinh.
+\end{enumerate}
