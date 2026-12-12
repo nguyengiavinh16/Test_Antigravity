@@ -1,0 +1,9 @@
+# =============================================================================
+# FILE: requirements/collect.txt
+# NÓ LÀM GÌ:
+#   Danh sách thư viện Python cho phần Thu thập, Chuẩn hóa luồng & Lưu trữ Bronze
+#   (collectors, normalizer local_runner, bronze_sink, và batch ingest nhẹ).
+# =============================================================================
+-r ingest.txt
+requests>=2.31,<3               # tải dữ liệu HTTP từ Binance Vision, OFAC, Darklist, P&D, GDELT
+defusedxml>=0.7.1,<1            # đọc XML danh sách trừng phạt OFAC an toàn
