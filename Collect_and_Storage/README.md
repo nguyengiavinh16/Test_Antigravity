@@ -1,237 +1,197 @@
-# Collect_and_Storage — Hướng dẫn Thu thập, Tiền xử lý & Lưu trữ Dữ liệu (Từ A đến Z)
+# CryptoGuard — Hệ thống Hợp nhất Thu thập, Lưu trữ Lakehouse & Phát hiện Thao túng Thời gian thực
 
-Chào bạn! Thư mục `Collect_and_Storage` này được tách ra từ dự án **CryptoGuard** và **chỉ giữ lại đúng 3 bước đầu tiên** của một hệ thống Big Data:
-1. **Thu thập (Collect):** Lấy dữ liệu thô từ thế giới bên ngoài (các sàn giao dịch tiền số, blockchain Ethereum, tin tức, danh sách cảnh báo...).
-2. **Tiền xử lý (Preprocess / Normalize):** "Rửa sạch", dịch các kiểu viết khác nhau về **một mẫu chung duy nhất**, lọc trùng lặp, và nhặt riêng dữ liệu lỗi.
-3. **Lưu trữ (Storage):** Cất dữ liệu gốc vào kho thô (**tầng Đồng / Bronze**) và cất dữ liệu đã làm sạch vào kho sạch (**tầng Bạc / Silver**).
+Thư mục `Collect_and_Storage` này đã được **tích hợp hợp nhất** từ 2 phần:
+- **Khung kiến trúc, Contract v1, Hạ tầng Kubernetes (R1), Bộ phát hiện thời gian thực PyFlink (R3), ML & Serving (R5)** từ repo chính của nhóm (`20261_Group2_BigDataStorage-Processing`).
+- **Toàn bộ mã nguồn thực thi Thu thập, Chuẩn hóa, Lưu trữ Bronze/Silver & Demo Offline (R2 & R4)** được nâng cấp theo đúng chuẩn contract v1 (`_ts_us`, JSON Schema Draft 2020-12, `replay.*` cách ly, catalog Iceberg `cg.*`).
 
-> Tài liệu này không giữ phần phát hiện gian lận, Machine Learning hay giao diện Dashboard để bạn tập trung hiểu trọn vẹn **dữ liệu từ lúc mới sinh ra cho tới khi nằm gọn gàng trong kho** như thế nào.
+> **Mục tiêu bài toán:** Phát hiện thao túng thị trường tiền mã hóa (`PUMP_SUSPECTED`, `DUMP_PHASE`) trên đa sàn (Binance, OKX, Coinbase, Kraken) và truy vết dòng tiền rủi ro on-chain Ethereum (OFAC, Darklist) về ví sàn tập trung.
 
 ---
 
-## 1. Hình dung bằng ví dụ đời thường: "Nhà máy phân loại nông sản"
-
-Hãy tưởng tượng bạn mở một **nhà máy thu mua trái cây từ nhiều tỉnh**:
-
-1. **Ngoài vườn (Nguồn dữ liệu bên ngoài):**
-   * Vườn A (Binance) đóng gói kiểu khác, cân theo gam.
-   * Vườn B (Coinbase) cân theo kilôgam, ghi ngày tháng kiểu Mỹ.
-   * Vườn C (Kraken) gọi quả cam là tên địa phương (`XBT`).
-   * Vườn D (Ethereum) viết phiếu giao hàng bằng... mã mật mã hệ 16 (`0x...`)!
-2. **Xe tải chở về & Bưu cục trung chuyển (`Collectors` + `Apache Kafka`):**
-   * Xe tải chạy ra vườn nghe ngóng từng giây (`WebSocket`) và bỏ nguyên trạng thùng hàng vào một "phong bì" có dán tem: *"Nhận từ vườn nào, lúc mấy giờ"* (`RawEnvelope`).
-   * Tài xế **tuyệt đối không tự ý bóc sửa hàng** mà thả thẳng vào hòm thư tương ứng ở bưu cục `Kafka` (`raw.trades.binance`, `raw.trades.coinbase`, `raw.eth.transfers`...).
-3. **Kho chứa thô — Tầng Đồng / `Bronze` (`MinIO s3://bronze/`):**
-   * Một thủ kho (`bronze_sink.py`) sao lưu nguyên vẹn mọi thùng hàng từ `Kafka` cất vào kho lạnh `MinIO Bronze`.
-   * Ngoài ra, cuối ngày còn có xe tải đi chở nguyên thùng lịch sử `.zip`, `.parquet`, `.xml`, `.json` từ Internet về cất thẳng vào đây.
-   * **Quy tắc vàng của Bronze:** *Giữ nguyên bản gốc 100%, không sửa, không xóa.* Nhờ vậy nếu sau này công thức rửa bị lỗi, ta luôn có hàng gốc để làm lại!
-4. **Dây chuyền rửa sạch & dán nhãn — Tiền xử lý (`Normalizer` & `Spark Silver`):**
-   * Bóc từng gói hàng, dịch tên gọi về chuẩn chung (`XBT/USD` → `BTC-USD`), đổi giờ về cùng một múi giờ quốc tế UTC, sửa các trường bị viết ngược, loại bỏ phiếu gửi trùng 2 lần (`TtlDedupSet`), đếm xem có rớt thùng hàng nào dọc đường không (`TradeGapTracker`), và nếu gặp hàng thối/thiếu thông tin thì hất sang **thùng hàng lỗi (`DLQ`)**.
-5. **Kho sạch — Tầng Bạc / `Silver` (`Kafka canonical.*` & `Apache Iceberg lake.silver.*`):**
-   * Lúc này mọi dữ liệu đã sạch bong, cùng một đơn vị đo, cùng một định dạng — sẵn sàng để các bộ phận phía sau lấy ra phân tích hoặc vẽ biểu đồ.
+## 1. Kiến trúc tổng quan (4 luồng dữ liệu)
 
 ```mermaid
 flowchart LR
-    subgraph SRC["1. Nguồn bên ngoài"]
-        CEX["4 Sàn: Binance, Coinbase, Kraken, OKX<br/>(WebSocket thời gian thực)"]
-        ETH["Mạng Ethereum<br/>(WebSocket logs ERC-20)"]
-        HIST["Kho lịch sử & Danh sách<br/>(Binance Vision, AWS ETH, OFAC,<br/>Darklist, Pump CSV, GDELT)"]
+    subgraph SRC["1. Nguồn dữ liệu"]
+        CEX["4 Sàn WS: Binance, OKX, Coinbase, Kraken<br/>(+ Binance @depth20)"]
+        ETH["Ethereum JSON-RPC WS<br/>(ERC-20 Transfer logs + newHeads)"]
+        BATCH_SRC["Nguồn Batch<br/>Binance Vision, AWS ETH Parquet,<br/>OFAC XML, MEW Darklist, Sapienza Pump, GDELT"]
     end
 
-    subgraph STREAM["2A. Đường ống Trực tiếp (Streaming)"]
-        COL["Collectors<br/>ingest/collectors/*"]
-        KRAW["Kafka: raw.*<br/>(Bọc phong bì RawEnvelope)"]
-        BSINK["Bronze Sink<br/>ingest/kafka_connect/bronze_sink.py"]
-        NORM["Normalizer<br/>streaming/normalizer/*<br/>(Dịch + Khử trùng + Dò hở)"]
-        KCAN["Kafka: canonical.*<br/>(Dữ liệu sạch)"]
-        KDLQ["Kafka: dlq.*<br/>(Hàng lỗi)"]
+    subgraph R2["2. Thu thập & Chuẩn hóa (R2)"]
+        COL["Collectors<br/>ingest/src/collectors/*"]
+        KRAW["Kafka: raw.*.v1<br/>(RawEnvelope v1)"]
+        NORM["Normalizer (PyFlink / local_runner)<br/>Dedup TTL 10p + Gap + DLQ"]
+        KCAN["Kafka: canonical.trades.v1<br/>canonical.onchain_transfers.v1"]
+        KDLQ["Kafka: dlq.normalizer.v1"]
+        ARCH["Bronze Archiver<br/>ingest/src/archiver/"]
+        RPL["Replay Tool<br/>ingest/src/replay/binance_vision.py"]
+        KREP["Kafka: replay.canonical.trades.v1"]
     end
 
-    subgraph BATCH["2B. Đường ống Theo ngày (Batch)"]
-        BING["Batch Ingest<br/>batch/ingest/*"]
-        SPK["Spark Silver + Ref<br/>batch/spark/jobs/*"]
+    subgraph R3["3. Phát hiện Thời gian thực (R3)"]
+        DET["PyFlink Detector<br/>streaming/detector/src/detector/<br/>(Windows 1m -> Features -> Rules -> Cases)"]
+        KALERT["Kafka: alerts.v1 / replay.alerts.v1<br/>features.symbol_1m.v1"]
     end
 
-    subgraph STORE["3. Kho Lưu Trữ"]
-        BRONZE[("MinIO: s3://bronze/<br/>(Kho thô nguyên bản)")]
-        ICE[("Apache Iceberg: s3://warehouse/<br/>lake.ref.* & lake.silver.*")]
-        RED[("Redis<br/>news:recent:{coin}")]
+    subgraph R4["4. Batch Lakehouse & Graph (R4)"]
+        AIR["Airflow DAGs<br/>batch/airflow/dags/"]
+        BING["Batch Ingest<br/>batch/src/cg_batch/ingest/"]
+        BRONZE[("MinIO / GCS: s3://cg-lake/bronze/<br/>(Bất biến, .jsonl.gz / .zip / .parquet)")]
+        SPK["PySpark -> Apache Iceberg<br/>cg.silver.* & cg.gold.*"]
+        GRAPH["Taint Propagation & Graph<br/>cg_batch/graph/taint.py"]
+    end
+
+    subgraph R5["5. Phục vụ & Đánh giá (R5)"]
+        RED[("Redis<br/>baseline:*, wallet_risk:*, exchange_wallet:*")]
+        MON[("MongoDB & FastAPI<br/>alerts, cases, wallet_risk")]
+        ML["ML & Evaluation<br/>ml/src/cg_ml/"]
     end
 
     CEX --> COL
     ETH --> COL
     COL --> KRAW
-    KRAW --> BSINK --> BRONZE
     KRAW --> NORM
     NORM --> KCAN
     NORM --> KDLQ
-    KCAN --> BSINK
-    HIST --> BING --> BRONZE
-    BRONZE --> SPK --> ICE
-    BING -.->|"Tin tức GDELT"| RED
+    KRAW --> ARCH --> BRONZE
+    KCAN --> ARCH
+    KALERT --> ARCH
+    KDLQ --> ARCH
+
+    KCAN --> DET
+    KREP --> DET
+    BATCH_SRC --> RPL --> KREP
+    RED -.->|"Baseline & Wallet Risk"| DET
+    DET --> KALERT --> MON
+    KALERT --> ML
+
+    BATCH_SRC --> AIR --> BING --> BRONZE --> SPK --> GRAPH
+    GRAPH --> RED
+    GRAPH --> MON
 ```
 
----
-
-## 2. Hai con đường chạy của dữ liệu
-
-Hệ thống chạy song song **2 đường ống** vì dữ liệu vừa có loại chảy liên tục từng mili-giây, vừa có loại đóng gói theo ngày:
-
-### Đường ống 1: Luồng trực tiếp (Streaming — "Chợ đang họp từng giây")
-1. **Thu thập (`ingest/collectors/`):**
-   * `binance.py`, `coinbase.py`, `kraken.py`, `okx.py` mở kết nối **WebSocket** (giống như gọi điện giữ máy liên tục 24/24) tới 4 sàn để nhận từng giao dịch vừa khớp lệnh.
-   * `binance_depth.py` chụp bảng 20 mức giá mua/bán đang chờ mỗi giây.
-   * `eth.py` nối tới máy chủ Ethereum (`eth_subscribe`) để nghe mỗi khi có ai chuyển đồng `USDT` hoặc `USDC`.
-   * Lớp cha `base.py` lo những việc chung: tự nối lại nếu rớt mạng, đếm số thứ tự xem có rơi mất giao dịch nào không (`GapTracker`), rồi bỏ bản tin gốc vào phong bì `RawEnvelope` gửi vào **Kafka topic `raw.*`**.
-2. **Cất bản sao thô (`ingest/kafka_connect/bronze_sink.py`):**
-   * Đọc từ `raw.trades.*` và `canonical.trades`, gom lại mỗi 5.000 dòng hoặc 30 giây thành 1 file `.jsonl` (mỗi dòng là 1 JSON) cất lên **MinIO Bronze**: `kafka/{topic}/date=YYYY-MM-DD/hour=HH/{ts}-{partition}.jsonl`.
-3. **Tiền xử lý luồng (`streaming/normalizer/`):**
-   * `local_runner.py` (chạy Python nhẹ trên laptop) hoặc `flink_job.py` (chạy phân tán trên cụm Flink) đọc từng tin từ `raw.trades.*` và `raw.eth.transfers`.
-   * Gọi hàm dịch thuật thuần `adapt()` hoặc `adapt_eth_transfer()` trong `adapters.py`.
-   * Kiểm tra xem tin này có bị gửi trùng trong 10 phút qua không bằng `TtlDedupSet` (`dedup.py`).
-   * Kiểm tra xem `trade_id` có bị nhảy cóc (rớt mạng mất tin) không bằng `TradeGapTracker` (`gaps.py`).
-   * Tin sạch → đẩy vào **Kafka `canonical.trades`** hoặc **`canonical.eth.transfers`**.
-   * Tin bị hỏng/thiếu trường → ném lỗi `SchemaError`, bọc nguyên bản tin hỏng gửi sang **Kafka `dlq.trades`** hoặc **`dlq.eth`**.
-
-### Đường ống 2: Luồng theo lô (Batch — "Cuối ngày tổng kết sổ")
-Airflow (`batch/airflow/dags/`) tự động chạy theo lịch:
-1. **Tải về kho Bronze (`batch/ingest/` + `daily_bronze_ingest.py`):**
-   * `binance_vision.py`: Tải lịch sử giao dịch (`trades`) và nến 1 phút (`klines_1m`) dạng `.zip`, kiểm tra mã vân tay **SHA-256** (`.CHECKSUM`) rồi cất vào `bronze/binance_vision/...`.
-   * `aws_eth.py`: Tải lịch sử chuyển token trên Ethereum dạng `.parquet` từ kho công cộng của Amazon S3 (`aws-public-blockchain`, không cần tài khoản) về `bronze/aws_eth/token_transfers/date=.../`.
-   * `ofac.py`: Tải danh sách ví tội phạm/trừng phạt của Bộ Tài chính Mỹ (`SDN_ADVANCED.XML`) về `bronze/ofac/date=.../`.
-   * `darklist.py`: Tải danh sách ví lừa đảo do cộng đồng MyEtherWallet báo cáo (`darklist.json`) về `bronze/darklist/date=.../`.
-   * `pump_dataset.py`: Tải bảng ghi lại các vụ bơm-xả giá thực tế (`pump_telegram.csv`) về `bronze/pump_dataset/`.
-   * `gdelt.py` (chạy mỗi 15 phút bởi `gdelt_15m_ingest.py`): Tải gói tin tức thế giới GDELT 2.0 (`.gkg.csv.zip`), kiểm tra **MD5**, cất vào `bronze/gdelt/`, lọc các bài báo nhắc tới coin và đẩy sang **Redis** (`news:recent:{base}`).
-2. **Làm sạch & lưu bảng Silver (`batch/spark/jobs/` + `daily_silver_etl.py`):**
-   * `ref_tables.py`: Đọc `config/pairs.yaml` và 2 file `.csv` trong `batch/reference/` để tạo 3 bảng danh bạ gốc `lake.ref.symbol_map`, `lake.ref.token_registry`, `lake.ref.exchange_wallets`.
-   * `silver_trades.py`: Giải nén file `.zip` từ Binance Vision (cộng thêm file `.jsonl` từ Kafka sink nếu cần), chuẩn hóa thành `CanonicalTrade`, khử trùng và ghi vào **`lake.silver.trades`**.
-   * `silver_minute_price.py`: Đọc nến 1 phút từ `klines_1m`, lấy giá đóng cửa từng phút của các đồng coin (và gắn thêm `WETH = ETH`, `WBTC = BTC`, stablecoin = `1.0 USD`) ghi vào **`lake.silver.minute_price`**.
-   * `silver_token_transfers.py`: Đọc file `.parquet` Ethereum từ `bronze/aws_eth/`, đổi địa chỉ ví về **chữ thường**, lọc bỏ token giả mạo bằng cách đối chiếu với `token_registry`, chia số lượng thô cho `10^decimals`, rồi ghép với bảng giá `minute_price` tại đúng phút đó (hoặc phút gần nhất trước đó — *as-of join*) để tính ra tiền USD (`amount_usd`), ghi vào **`lake.silver.token_transfers_usd`**.
-   * `silver_labels.py`: Đọc ảnh chụp nhiều ngày của OFAC (`confidence=1.0`) và Darklist (`confidence=0.6`), gộp lại và tự động phát hiện ngày ví được gỡ khỏi danh sách (`valid_to`), ghi vào **`lake.silver.labels`**.
-   * `silver_pump_events.py`: Đọc CSV các vụ bơm giá, chuẩn hóa giờ UTC và tên cặp coin `BASE-USDT`, ghi vào **`lake.silver.pump_events`**.
+4 luồng vận hành tách biệt:
+1. **Hot Path (vài giây):** `Collectors` → `raw.*.v1` → `Normalizer` → `canonical.*.v1` → `Detector (R3)` → `alerts.v1` → `MongoDB / API`.
+2. **Cold Path (giờ/ngày):** `Airflow` → `Batch Ingest` → `s3://cg-lake/bronze/` → `Spark MERGE` → `cg.silver.*` & `cg.gold.*` (Iceberg JDBC Catalog trên Postgres).
+3. **Feedback Path (hằng ngày):** `Gold` xuất `baseline:<symbol>:<exchange>:<hour>`, `wallet_risk:<address>`, `exchange_wallet:<address>` lên `Redis` để làm giàu cho `Detector (R3)`.
+4. **Replay Path (cô lập hoàn toàn):** `replay.binance_vision` đọc `.zip` từ Bronze, xuất `CanonicalTrade v1` có gắn `replay_run_id` vào riêng `replay.canonical.trades.v1` — **tuyệt đối không trộn vào topic live**.
 
 ---
 
-## 3. Giải thích 5 "cái bẫy dữ liệu bẩn" (Ví dụ TRƯỚC → SAU)
+## 2. Hợp đồng dữ liệu (Data Contracts v1) & 5 "Bẫy dữ liệu bẩn"
 
-Dữ liệu thực tế ngoài đời rất lộn xộn. Đây là 5 cái bẫy mà phần code tiền xử lý phải giải quyết:
+Mọi giao tiếp giữa R1–R5 đều đi qua **`contracts/`** và được kiểm định tự động bằng JSON Schema Draft 2020-12 (`additionalProperties: false`) thông qua `cryptoguard_common.contracts.validate`:
 
-### Bẫy 1: Mua hay Bán bị viết ngược! (`taker_side`)
-Khi có một giao dịch khớp lệnh, luôn có 2 người:
-* **Maker:** Người đặt lệnh chờ sẵn trên bảng giá (người bị động).
-* **Taker:** Người lao vào khớp ngay vào lệnh đang chờ (người chủ động đẩy giá lên/xuống).
-
-Ta cần biết **Taker** đang **mua (`"buy"`)** hay **bán (`"sell"`)**, nhưng các sàn lại ghi khác nhau:
-* **Binance** gửi cờ `m` (*isBuyerMaker*):
-  * `m: false` (người mua KHÔNG phải maker) → **TRƯỚC:** `"m": false` → **SAU:** `"taker_side": "buy"`
-  * `m: true` (người mua là maker) → **TRƯỚC:** `"m": true` → **SAU:** `"taker_side": "sell"`
-* **Coinbase** gửi `"side"` là chiều của **Maker** (ngược hẳn với Taker!):
-  * **TRƯỚC:** `"side": "buy"` (maker đặt chờ mua, taker bán úp vào) → **SAU:** `"taker_side": "sell"`
-* **Kraken v2 & OKX v5** gửi `"side"` đã là chiều của Taker → giữ nguyên.
-
-### Bẫy 2: Cùng một đồng coin nhưng mỗi sàn gọi một tên
-* **TRƯỚC:**
-  * Binance gọi là `PEPEUSDT` (viết dính liền)
-  * Coinbase gọi là `BTC-USD` (dấu gạch ngang)
-  * Kraken gọi Bitcoin là `XBT/USD` (tên cổ `XBT` và dấu gạch chéo `/`)
-  * OKX gọi là `PEPE-USDT`
-* **SAU** (qua `common/symbols.py` + `config/pairs.yaml`):
-  * Mọi sàn đều chuẩn hóa về dạng **`BASE-QUOTE`**: `PEPE-USDT`, `BTC-USD` (đổi `XBT` → `BTC`, `XDG` → `DOGE`).
-
-### Bẫy 3: File CSV không tiêu đề & đồng hồ nhảy từ 13 số lên 16 số (năm 2025)
-* File `.zip` tải từ Binance Vision **không có dòng tiêu đề cột** ở dòng đầu tiên — nhảy thẳng vào số liệu:
-  ```csv
-  512334901,0.00002011,5000000.0,100.55,1740787200121000,False,True
-  ```
-* Từ ngày **01/01/2025**, cột thời gian của Binance đổi từ **mili-giây (13 chữ số)** sang **micro-giây (16 chữ số)**. Nếu không kiểm tra độ lớn (`to_epoch_ms()` trong `common/timeutils.py`), con số `1740787200121000` sẽ bị hiểu nhầm thành... năm **56.000 sau Công nguyên**!
-* **SAU:** Mọi mốc thời gian đều về chuẩn **mili-giây (13 chữ số)** và chuỗi UTC ISO-8601 (`"2025-03-01T00:00:00.121Z"`).
-
-### Bẫy 4: Số hệ 16 trên Ethereum, token giả mạo, và "lịch sử bị viết lại" (`Chain Reorg`)
-* **TRƯỚC** (Ethereum gửi log hệ 16 khó đọc):
-  * Địa chỉ ví gửi nằm ở 40 ký tự cuối của `topics[1]`: `"0x000000000000000000000000bad0...0001"`
-  * Số tiền nằm ở `data`: `"0x00000000000000000000000000000000000000000000000000000005d21dba00"`
-  * Trên Ethereum ai cũng tạo được đồng tiền giả đặt tên `"USDT"`, nên phải đối chiếu đúng địa chỉ hợp đồng trong `batch/reference/token_registry.csv` và chia đúng cho `10^decimals` (USDT/USDC chia `10^6`, còn PEPE/DAI/WETH chia `10^18` — chia nhầm là tiền lệch 1.000 tỷ lần!).
-  * Khi hai nhánh block cạnh tranh nhau trên Ethereum, một block vừa nhận có thể bị hủy bỏ (**Chain Reorg**): Ethereum gửi lại log đó với cờ `"removed": true`. Hệ thống **giữ nguyên cờ `removed: true`** và dùng khóa khử trùng riêng (`:retract`) để không chặn nhầm lệnh thu hồi.
-* **SAU** (`adapt_eth_transfer()`):
-  * `"from_address": "0xbad0...0001"`, `"token_symbol": "USDT"`, `"amount": 25000.0`, `"amount_usd": 25000.0`, `"removed": false`.
-
-### Bẫy 5: Tin trùng, rớt tin, tin hỏng & bẫy từ tiếng Anh trong tin tức
-* **Tin trùng (`TtlDedupSet`):** Collector mất mạng nối lại có thể gửi 1 giao dịch 2 lần → hệ thống nhớ `event_id` trong 10 phút (`600.000 ms`) để chặn bản trùng.
-* **Rớt tin (`TradeGapTracker`):** `trade_id` đang `10` nhảy lên `15` → ghi nhận bị khuyết `4` giao dịch.
-* **Tin hỏng (`DLQ`):** Thiếu giá hoặc giá `<= 0` / `NaN` → đẩy nguyên bản tin gốc sang topic `dlq.trades` hoặc `dlq.eth` kèm lý do (ví dụ `MISSING_FIELD:px`), không làm sập chương trình.
-* **Tin tức GDELT (`AMBIGUOUS_TICKERS`):** Đồng coin tên `MEME`, `ONE`, `LINK`, `PEOPLE` trùng với từ tiếng Anh bình thường. Nếu bài báo chỉ nói *"funny meme cats"* mà không có từ khóa crypto (`bitcoin`, `binance`, `crypto`, `blockchain`...), hàm `filter_gdelt_gkg_rows()` sẽ **bỏ qua** để không hiểu nhầm!
+1. **Đơn vị thời gian thống nhất Micro-giây UTC (`_ts_us`, ADR-0004):**
+   - Khắc phục bẫy Binance Vision chuyển từ mili-giây (13 chữ số) sang micro-giây (16 chữ số) từ năm 2025, OKX gửi chuỗi ms, Coinbase/Kraken gửi ISO-8601.
+   - `epoch_to_us()` và `iso_to_us()` chuẩn hóa toàn bộ về số nguyên micro-giây UTC (`event_ts_us`, `ingest_ts_us`, `block_ts_us`).
+2. **Chiều giao dịch bị viết ngược (`taker_side`):**
+   - Binance `m=True` (buyer is maker) → `taker_side="sell"`; `m=False` → `"buy"`.
+   - Coinbase `side` là chiều của **Maker** → tự động đảo ngược (`"buy"` → `"sell"`, `"sell"` → `"buy"`).
+   - OKX & Kraken v2 `side` là chiều của Taker → giữ nguyên.
+3. **Chuẩn hóa mã cặp & chính sách từ chối symbol lạ:**
+   - Tra cứu qua `contracts/reference/symbol_map.csv` (`XBT/USD` → `BTC-USD`, `PEPEUSDT` → `PEPE-USDT`).
+   - Symbol chưa khai báo **không tự đoán** mà bị đẩy sang `dlq.normalizer.v1` với mã `UNKNOWN_SYMBOL`.
+4. **On-chain Ethereum (`onchain_transfer.v1`, `amount_raw`, `Chain Reorg`):**
+   - Giải mã `topics[1..2]` (địa chỉ chữ thường) và `data` hex lưu dưới dạng chuỗi thập phân chính xác tuyệt đối `amount_raw` (tránh tràn `2^64`).
+   - Đối chiếu `contracts/reference/token_registry.csv` chống token giả mạo tên `USDT`; token ngoài danh bạ gán `amount = null` và đếm vào Data Quality (không đoán `10^18`).
+   - Theo dõi `newHeads` để phân loại `pending` / `confirmed`, và giữ nguyên log có `removed: true` khi chain reorg để phát bản ghi `status = "retracted"` (dùng khóa dedup `:retract` riêng).
+   - Quy đổi USD lịch sử bằng **as-of join** theo `cg.silver.minute_price` (tuyệt đối không dùng giá tương lai).
+5. **Khử trùng, Dò hở, DLQ & Tin tức GDELT:**
+   - `TtlDedupSet` (10 phút theo `event_id`), `GapTracker` / `TradeGapTracker` theo dõi `trade_id` bị nhảy cóc.
+   - Bản ghi lỗi không làm sập luồng mà bọc nguyên bản kèm tọa độ Kafka (`source_topic`, `source_partition`, `source_offset`, `error_type`) sang `dlq.normalizer.v1` / `dlq.detector.v1`.
+   - `filter_gdelt_gkg_rows` lọc các ticker trùng từ tiếng Anh (`MEME`, `ONE`, `LINK`, `SUI`, `PEOPLE`...) yêu cầu phải có ngữ cảnh crypto.
 
 ---
 
-## 4. Bản đồ thư mục & file trong `Collect_and_Storage`
+## 3. Cấu trúc thư mục & Vai trò
 
-| Thư mục / File | Vai trò ngắn gọn |
-|---|---|
-| `demo_offline.py` | Script chạy thử toàn bộ quy trình Thu thập → Tiền xử lý → Lưu trữ ngay trên máy không cần Docker |
-| `tests/test_collect_and_storage.py` | Bộ kiểm thử tự động (`pytest`) kiểm tra toàn bộ hàm thu thập, tiền xử lý, lưu kho |
-| `config/pairs.yaml` | Danh bạ 20 đồng coin, tên gọi trên từng sàn và bí danh (`XBT` → `BTC`) |
-| `common/` | Thư viện dùng chung: đọc cấu hình (`config.py`), tên topic Kafka (`topics.py`), mẫu bản ghi (`schemas.py`), đổi tên coin (`symbols.py`), đổi múi giờ (`timeutils.py`), schema Avro (`avro/`) |
-| `ingest/collectors/` | 6 bộ thu thập WebSocket thời gian thực: `binance.py`, `binance_depth.py`, `coinbase.py`, `kraken.py`, `okx.py`, `eth.py` và lớp khung chung `base.py` |
-| `ingest/kafka_connect/` | `bronze_sink.py` đọc dữ liệu JSON từ Kafka và cất thành từng file `.jsonl` vào MinIO Bronze |
-| `ingest/replay/` | `download_binance_vision.py` (tải lịch sử Binance) & `replay_binance_vision.py` (phát lại file lịch sử vào Kafka) |
-| `streaming/normalizer/` | `adapters.py` (dịch 4 sàn + ETH), `dedup.py` (lọc trùng), `gaps.py` (dò hở), `local_runner.py` (chạy Python thuần), `flink_job.py` (chạy trên Apache Flink) |
-| `batch/common/` | `s3.py` (đọc/ghi MinIO Bronze hoặc thư mục ổ cứng `--local-dir`), `spark_session.py` (kết nối Spark với Iceberg & MinIO) |
-| `batch/reference/` | Danh sách hợp đồng token thật (`token_registry.csv`) và ví nóng của các sàn (`exchange_wallets.csv`) |
-| `batch/ingest/` | 6 script tải dữ liệu thô theo lô: `binance_vision.py`, `aws_eth.py`, `ofac.py`, `darklist.py`, `pump_dataset.py`, `gdelt.py` |
-| `batch/spark/jobs/` | 6 job PySpark làm sạch sang bảng Iceberg: `ref_tables.py`, `silver_trades.py`, `silver_minute_price.py`, `silver_token_transfers.py`, `silver_labels.py`, `silver_pump_events.py` |
-| `batch/airflow/dags/` | 3 lịch chạy tự động Airflow: `daily_bronze_ingest.py`, `daily_silver_etl.py`, `gdelt_15m_ingest.py` |
-| `scripts/` | `create_topics.py` (tạo sẵn 13 Kafka topics) và `register_schemas.py` (kiểm tra schema Avro) |
-| `docker-compose.yml` & `infra/` | Cấu hình bật nhanh Kafka, MinIO, Postgres, Redis, Collectors, Normalizer, Bronze Sink và Spark |
+| Thư mục / File | Vai trò | Nội dung chính |
+|---|---|---|
+| [`contracts/`](contracts/) | Chung | 8 JSON Schema (`*.v1.schema.json`), `kafka-topics.yaml` (15 topics), samples valid/invalid, bảng tham chiếu (`symbol_map.csv`, `token_registry.csv`, `exchange_wallets.csv`) |
+| [`libs/common/`](libs/common/) | Chung | Gói `cryptoguard_common`: `config.py`, `contracts.py`, `timeutil.py`, `reference.py`, `binance_vision.py`, `features.py` (dùng chung cho Flink & Spark) |
+| [`config/`](config/) | Chung | `base.yaml`, `local.yaml`, `cloud.yaml` (override qua `CG_PROFILE` và biến môi trường `CG_*`) |
+| [`ingest/src/`](ingest/src/) | **R2** | `collectors/` (Binance, Binance Depth, OKX, Coinbase, Kraken, ETH RPC), `archiver/bronze_archiver.py` (ghi `.jsonl.gz` at-least-once), `replay/binance_vision.py` (merge `heapq` phát vào `replay.canonical.trades.v1`) |
+| [`streaming/normalizer/`](streaming/normalizer/) | **R2** | `adapters.py`, `onchain.py`, `dedup.py`, `gaps.py`, `normalize.py` (`NormalizerPipeline`), `local_runner.py` (Python thuần), `job.py` (PyFlink DataStream) |
+| [`streaming/detector/`](streaming/detector/) | **R3** | Bộ phát hiện thời gian thực hoàn chỉnh: `validation.py`, `windows.py`, `baseline.py`, `rules.py`, `cases.py`, `onchain.py`, `job.py` (PyFlink), báo cáo `DET-02..08` |
+| [`batch/`](batch/) | **R4** | `ddl/iceberg_tables.sql` (catalog `cg`), `cg_batch/bronze_store.py`, `ingest/` (`binance_vision`, `aws_eth`, `ofac`, `darklist`, `pump_dataset`, `gdelt`), `jobs/` (`apply_ddl`, `bronze_to_silver_trades`, `silver_minute_price`, `silver_onchain_transfers`, `silver_labels`, `wallet_graph`), `graph/taint.py`, `airflow/dags/` (4 DAGs) |
+| [`ml/`](ml/) & [`serving/`](serving/) | **R5** | Metric đánh giá `cg_ml/evaluation/metrics.py`, MongoDB schema, khung FastAPI `cg_serving/api.py` |
+| [`infra/`](infra/) | **R1** | Manifest Kubernetes (`kind` local & GCP), `scripts/gen_topics.py`, `scripts/create_topics_local.py`, Postgres init SQL |
+| [`demo_offline.py`](demo_offline.py) | Demo | Chạy thử trọn 5 chặng Collect → Normalize → Bronze `.jsonl.gz` → Batch/Silver/Graph → Detector `Alert v1` hoàn toàn offline |
+| [`docker-compose.yml`](docker-compose.yml) | Dev nhanh | Bật nhanh Kafka (`:32100`), Kafka UI (`:8080`), MinIO (`:30900`), Postgres (`:30432`), Redis (`:30379`), MongoDB (`:30017`) |
 
 ---
 
-## 5. Hướng dẫn thực hành từng bước
+## 4. Hướng dẫn chạy & kiểm thử
 
-### Cách 1: Chạy ngay trên máy cá nhân (Không cần Docker — mất 5 giây)
+### Cách 1: Chạy Offline trên máy cá nhân (Không cần Docker / K8s — 5 giây)
 
-Mở PowerShell tại thư mục `Collect_and_Storage`:
+Từ thư mục `Collect_and_Storage`:
 
 ```powershell
-cd c:\Users\NCPC\Pictures\Test_Antigravity\Collect_and_Storage
+# 1. Cài đặt gói dùng chung (chỉ cần chạy 1 lần trong .venv)
+..\.venv\Scripts\python.exe -m pip install -e .\libs\common
 
-# 1. Chạy mô phỏng toàn bộ quy trình Thu thập -> Tiền xử lý -> Lưu trữ
+# 2. Chạy demo trọn vẹn 5 tầng (R2 -> Bronze -> R4 -> R3 Alert v1)
 ..\.venv\Scripts\python.exe demo_offline.py
 
-# Hoặc giữ lại các file Bronze mẫu ra thư mục ./demo_bronze để tự mở xem bằng Notepad / VS Code:
+# Hoặc giữ lại thư mục Bronze mẫu (.jsonl.gz, .zip, .xml, .json) để kiểm tra:
 ..\.venv\Scripts\python.exe demo_offline.py --keep-dir ./demo_bronze
 
-# 2. Chạy bộ kiểm thử tự động để xác minh mọi hàm xử lý chạy đúng:
-..\.venv\Scripts\pytest.exe -v
+# 3. Chạy toàn bộ unit test & contract test (250+ test cases):
+..\.venv\Scripts\pytest.exe -q
 
-# 3. Kiểm tra tính hợp lệ của mẫu dữ liệu Avro:
-..\.venv\Scripts\python.exe -m scripts.register_schemas --dry-run
+# 4. Kiểm tra lint mã nguồn:
+..\.venv\Scripts\ruff.exe check .
 
-# 4. (Tùy chọn, cần Internet) Nghe thử dữ liệu THẬT từ sàn Binance trong 10 giây và in ra màn hình:
-..\.venv\Scripts\python.exe -m ingest.collectors.binance --stdout --symbols BTCUSDT,PEPEUSDT --duration-seconds 10
+# 5. (Tùy chọn, cần Internet) Thu thử dữ liệu thật từ Binance ra màn hình trong 10 giây:
+$env:PYTHONPATH = "ingest\src"
+..\.venv\Scripts\python.exe -m collectors.main --source binance --stdout --symbols BTCUSDT,PEPEUSDT --duration-seconds 10
 ```
 
-### Cách 2: Chạy đầy đủ với Docker Compose (Kafka + MinIO + Normalizer + Bronze Sink)
+### Cách 2: Chạy nhanh bằng Docker Compose (Kafka + MinIO + Postgres + Redis + Apps)
+
+Các cổng được cấu hình khớp với `config/base.yaml`:
 
 ```powershell
-cd c:\Users\NCPC\Pictures\Test_Antigravity\Collect_and_Storage
 Copy-Item .env.example .env
 
-# 1. Bật hạ tầng lưu trữ & truyền tin (Kafka, Kafka UI, MinIO, Postgres, Redis)
+# Bật hạ tầng lõi (Kafka :32100, Kafka UI :8080, MinIO :30900/:30901, Postgres :30432, Redis :30379, Mongo :30017)
 docker compose up -d
 
-# 2. Bật thêm các bộ thu thập (Binance, Coinbase), Normalizer và Bronze Sink
+# Bật thêm các ứng dụng thu thập, chuẩn hóa và lưu kho Bronze
 docker compose --profile apps up -d --build
-
-# Xem trạng thái và log dữ liệu chạy trực tiếp:
-docker compose ps
-docker compose logs -f collector-binance normalizer bronze-sink
+docker compose logs -f collector-binance normalizer archiver
 ```
 
-Sau khi chạy Cách 2, bạn có thể mở trình duyệt xem dữ liệu đang chảy và được cất giữ:
-* **Kafka UI:** `http://localhost:8080` (xem các topic `raw.trades.*`, `canonical.trades`, `dlq.trades`)
-* **MinIO Console:** `http://localhost:9001` (đăng nhập `minioadmin` / `minioadmin123`, mở bucket `bronze` để xem các file `.jsonl` được tự động lưu theo ngày/giờ)
+- **Kafka UI:** `http://localhost:8080`
+- **MinIO Console:** `http://localhost:30901` (tài khoản mặc định trong `.env.example`, bucket `cg-lake`)
 
-Khi muốn tắt Docker:
+Tắt Docker Compose:
 ```powershell
 docker compose --profile apps down
 ```
+
+### Cách 3: Chạy trên Kubernetes (`kind` local → GCP `kubeadm`, chuẩn ADR-0001)
+
+Trên Linux hoặc WSL2 Ubuntu:
+
+```bash
+cp .env.example .env
+make dev-install
+make test
+make up             # kind + Strimzi Kafka + MinIO + Postgres
+make up-stream      # + Flink Kubernetes Operator (R2, R3)
+make up-batch       # + Spark Operator + Airflow (R4, R5)
+make up-serving     # + MongoDB + Redis (R3, R5)
+make status
+```
+
+---
+
+## 5. Tài liệu tham khảo nội bộ
+- [docs/architecture.md](docs/architecture.md) — Kiến trúc 4 luồng và nguyên tắc thiết kế
+- [docs/data-contracts.md](docs/data-contracts.md) — Quy ước contract, reason codes, Redis keys, Mongo collections
+- [docs/decisions/](docs/decisions/) — Các quyết định kiến trúc (ADR-0001 đến ADR-0005)
+- [team/](team/) — Phân công phạm vi & tiêu chí chấp nhận từng vai trò R1–R5
